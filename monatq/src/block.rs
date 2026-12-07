@@ -12,10 +12,20 @@ pub enum BlockConfig {
     Elementwise,
     /// Fixed-width groups of `size` values along `axis`, with a short final group when the
     /// axis length is not a multiple of `size`. `size` must be positive.
-    Size { size: usize, axis: isize },
+    Size {
+        /// Number of elements per group (last group may be shorter).
+        size: usize,
+        /// Axis along which elements are grouped (negative axes count from the end).
+        axis: isize,
+    },
     /// `count` balanced groups along `axis`, larger groups first. `count` must be positive
     /// and is clamped to the axis length.
-    Count { count: usize, axis: isize },
+    Count {
+        /// Requested number of groups along `axis` (clamped to the axis length).
+        count: usize,
+        /// Axis along which elements are grouped (negative axes count from the end).
+        axis: isize,
+    },
 }
 
 impl BlockConfig {

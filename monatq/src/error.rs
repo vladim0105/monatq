@@ -12,20 +12,35 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// A tensor sample did not match the digest's element count.
     #[error("tensor sample has {actual} elements but this digest tracks {expected}")]
-    ShapeMismatch { expected: usize, actual: usize },
+    ShapeMismatch {
+        /// Expected number of elements.
+        expected: usize,
+        /// Actual number of elements provided.
+        actual: usize,
+    },
 
     /// A tensor sample contained an unsupported value (such as NaN).
     #[error("invalid tensor input: {reason}")]
-    InvalidInput { reason: &'static str },
+    InvalidInput {
+        /// Explanation of why the input was rejected.
+        reason: &'static str,
+    },
 
     /// A flat atomic-block index was outside the compact digest geometry.
     #[error("block index {index} is out of bounds for {numel} atomic blocks")]
-    IndexOutOfBounds { index: usize, numel: usize },
+    IndexOutOfBounds {
+        /// Out-of-bounds block index supplied by the caller.
+        index: usize,
+        /// Total number of atomic blocks in the digest.
+        numel: usize,
+    },
 
     /// A configuration value was rejected at construction time.
     #[error("invalid configuration for {parameter}: {message}")]
     InvalidConfig {
+        /// Name of the rejected configuration parameter.
         parameter: &'static str,
+        /// Explanation of why the value was rejected.
         message: &'static str,
     },
 
@@ -35,7 +50,9 @@ pub enum Error {
     /// tracked separately are not combined, because either change would discard state.
     #[error("cannot {operation} this digest: {reason}")]
     IncompatibleLayout {
+        /// Name of the layout operation that failed.
         operation: &'static str,
+        /// Explanation of why the layouts are incompatible.
         reason: &'static str,
     },
 

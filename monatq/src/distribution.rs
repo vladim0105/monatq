@@ -101,9 +101,13 @@ fn l1_distance(a: &[f32; N_PADDED], b: &[f32; N_PADDED]) -> f32 {
 /// within the calibrated threshold.
 #[derive(Debug, Clone, Copy, PartialEq, strum::EnumIter, serde::Serialize, serde::Deserialize)]
 pub enum Distribution {
+    /// Gaussian / normal distribution.
     Normal,
+    /// Continuous uniform distribution.
     Uniform,
+    /// Symmetric double-exponential (Laplace) distribution.
     Laplace,
+    /// Right-skewed log-normal distribution.
     LogNormal,
     /// Symmetric mixture of two Gaussians: 0.5·N(-d, σ_c) + 0.5·N(+d, σ_c)
     /// with d = √3/2, σ_c = 0.5 (zero-mean, unit-variance).

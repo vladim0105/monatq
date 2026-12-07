@@ -1,9 +1,21 @@
+//! Approximate quantile tracking for tensors using the compact RankKnot streaming summary.
+//!
+//! [`TensorDigest`] tracks per-element or axis-local blockwise quantile distributions in 268
+//! bytes of state per block, with parallel Rayon updates, lock-free read-only queries,
+//! layout transforms (`reshape`, `remap`, `permute`, `coarsen`, `slice`, `split`, `concat`,
+//! `merge_axes`), quantization metrics (`abs_quantile`, `quantization_mse`), and versioned
+//! zstd-compressed snapshots.
+
+#![warn(missing_docs)]
+
 mod block;
+/// Empirical distribution family classification.
 pub mod distribution;
 mod error;
 mod rankknot;
 #[cfg(feature = "visualize")]
 mod server;
+/// Supported tensor element types (`f32` and `i32`).
 pub mod tensor_value;
 
 pub use block::BlockConfig;
@@ -14,7 +26,9 @@ pub use tensor_value::TensorValue;
 
 /// A loaded digest whose element type was determined from its snapshot.
 pub enum AnyTensorDigest {
+    /// A digest tracking `f32` tensors.
     F32(TensorDigest<f32>),
+    /// A digest tracking `i32` tensors.
     I32(TensorDigest<i32>),
 }
 

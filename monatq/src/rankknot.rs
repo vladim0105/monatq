@@ -1704,11 +1704,14 @@ impl<T: TensorValue> TensorDigest<T> {
             .collect()
     }
 
+    /// Start a blocking HTTP visualizer on `127.0.0.1:{MONATQ_PORT}` (default `7777`).
     #[cfg(feature = "visualize")]
     pub fn visualize(&self) -> Result<()> {
         crate::server::serve(self)
     }
 
+    /// Start an HTTP visualizer on `127.0.0.1:{MONATQ_PORT}` (default `7777`) until `stop`
+    /// is set to `true`.
     #[cfg(feature = "visualize")]
     pub fn visualize_until(&self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
         crate::server::serve_until(self, stop)
