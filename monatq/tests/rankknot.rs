@@ -645,3 +645,52 @@ fn i32_values_beyond_the_f32_mantissa_lose_exactness() {
     assert_eq!(td.max()[0], above as f32);
     assert_eq!(td.max()[0] as i32, above - 1);
 }
+
+#[test]
+fn nan_update_is_rejected_without_mutating_digest() {
+    for capacity in [0, 16] {
+        let mut td =
+            TensorDigest::<f32, RankKnot>::with_config(&[3], RankKnotConfig { buffer_capacity: capacity });
+        td.update(&[1.0, 2.0, 3.0]).unwrap();
+        let err = td
+            .update(&[4.0, f32::NAN, 6.0])
+            .expect_err("NaN input must be rejected");
+        assert!(err.is_invalid_input(), "unexpected error: {err}");
+        // Digest state must remain untouched by the rejected sample.
+        assert_eq!(td.sample_count(), 1);
+        assert_eq!(td.min(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(td.max(), vec![1.0, 2.0, 3.0]);
+    }
+}
+
+#[test]
+fn quantiles_single_pass_matches_scalar_quantile_calls() {
+    let mut rng = Rng(0x1357_9bdf_2468_ace0);
+    let mut td = TensorDigest::<f32, RankKnot>::new(&[128]);
+    for _ in 0..200 {
+        let row: Vec<f32> = (0..128).map(|_| rng.normal()).collect();
+        td.update(&row).unwrap();
+    }
+    assert!(td.quantiles(&[]).is_empty());
+
+    let qs = [0.99, 0.0, 0.5, 0.01, 1.0, 0.5, f32::NAN];
+    let batch = td.quantiles(&qs);
+    assert_eq!(batch.len(), qs.len());
+    for (qi, &q) in qs.iter().enumerate() {
+        let single = td.quantile(q);
+        for (a, b) in batch[qi].iter().zip(&single) {
+            if q.is_nan() {
+                assert!(a.is_nan() && b.is_nan());
+            } else {
+                assert_eq!(a, b);
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_merge_all_over_512_blocks_matches_pooled_population() {
+    let ((mean, max), _) = merge_fidelity(512, 200, |rng, c| rng.normal() + (c % 8) as f32);
+    assert!(mean < 0.002, "mean rank error {mean:.6}");
+    assert!(max < 0.01, "max rank error {max:.6}");
+}

@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 use rayon::prelude::*;
 
 use crate::{
@@ -121,17 +119,45 @@ struct Entry {
 const _: () = assert!(std::mem::size_of::<Entry>() * MERGE_ENTRY_BUDGET == 32 * 1024);
 const _: () = assert!(MERGE_FANIN * RANK_KNOT_K == MERGE_ENTRY_BUDGET);
 
+/// Positions per L1-resident transpose tile in elementwise `process_batch`.
+const TILE_POSITIONS: usize = 64;
+
+/// Minimum block count before `merge_range` fans out the top level across Rayon workers.
+const PARALLEL_MERGE_MIN_BLOCKS: usize = 256;
+
 struct RankKnotScratch {
     incoming: Vec<f32>,
+    sortable: Vec<u32>,
+    tile: Vec<f32>,
     entries: Vec<Entry>,
     boundaries: [usize; RANK_KNOT_K - 1],
 }
 
 impl RankKnotScratch {
-    fn new(rows: usize) -> Self {
+    fn new_tiled(rows: usize, tile_positions: usize) -> Self {
         Self {
-            incoming: Vec::with_capacity(rows),
+            incoming: Vec::new(),
+            sortable: if rows == 16 || rows <= 1 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(rows)
+            },
+            tile: vec![0.0; tile_positions * rows],
             entries: Vec::with_capacity(RANK_KNOT_K + rows),
+            boundaries: [0; RANK_KNOT_K - 1],
+        }
+    }
+
+    fn new_strided(values_per_block: usize) -> Self {
+        Self {
+            incoming: Vec::with_capacity(values_per_block),
+            sortable: if values_per_block == 16 || values_per_block <= 1 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(values_per_block)
+            },
+            tile: Vec::new(),
+            entries: Vec::with_capacity(RANK_KNOT_K + values_per_block),
             boundaries: [0; RANK_KNOT_K - 1],
         }
     }
@@ -195,45 +221,79 @@ impl<T: TensorValue> RankKnotStorage<T> {
         rows: usize,
     ) {
         let input_numel = layout.input_numel();
-        let values_per_block = rows * layout.max_block_len();
-        states
-            .par_iter_mut()
-            .zip(state_weights.par_iter_mut())
-            .with_min_len(64)
-            .enumerate()
-            .for_each_init(
-                || RankKnotScratch::new(values_per_block),
-                |scratch, (position, (state, weight))| {
-                    scratch.incoming.clear();
-                    let (start, stride, len) = layout.span(position);
-                    for row in data.chunks_exact(input_numel) {
-                        scratch
-                            .incoming
-                            .extend((0..len).map(|k| row[start + k * stride].to_f32()));
-                    }
-                    scratch
-                        .incoming
-                        .sort_unstable_by(|left, right| left.partial_cmp(right).unwrap());
-                    let minimum = scratch.incoming[0];
-                    let maximum = scratch.incoming[scratch.incoming.len() - 1];
-                    let old_count = *weight;
-                    merge_old_and_incoming(
-                        state,
-                        old_count,
-                        &scratch.incoming,
-                        &mut scratch.entries,
-                    );
-                    if old_count == 0 {
-                        state.min = minimum;
-                        state.max = maximum;
-                    } else {
-                        update_min(&mut state.min, minimum);
-                        update_max(&mut state.max, maximum);
-                    }
-                    compress_and_store(&scratch.entries, state, &mut scratch.boundaries);
-                    *weight = weight.saturating_add(scratch.incoming.len() as u64);
-                },
-            );
+        if layout.each_element_is_a_block() && rows > 1 {
+            // Tiled elementwise fast path: transpose `[rows, chunk_len]` into an L1-resident
+            // buffer so each row is read sequentially instead of taking `rows` strided cache
+            // misses per position.
+            let tile_positions = states.len().min(TILE_POSITIONS);
+            states
+                .par_chunks_mut(TILE_POSITIONS)
+                .zip(state_weights.par_chunks_mut(TILE_POSITIONS))
+                .enumerate()
+                .for_each_init(
+                    || RankKnotScratch::new_tiled(rows, tile_positions),
+                    |scratch, (chunk_index, (state_chunk, weight_chunk))| {
+                        let base = chunk_index * TILE_POSITIONS;
+                        let chunk_len = state_chunk.len();
+                        for (row_idx, row) in data.chunks_exact(input_numel).enumerate() {
+                            let src = &row[base..base + chunk_len];
+                            for (offset, &val) in src.iter().enumerate() {
+                                scratch.tile[offset * rows + row_idx] = val.to_f32();
+                            }
+                        }
+                        for (offset, (state, weight)) in state_chunk
+                            .iter_mut()
+                            .zip(weight_chunk.iter_mut())
+                            .enumerate()
+                        {
+                            let incoming = &mut scratch.tile[offset * rows..(offset + 1) * rows];
+                            sort_f32_total(incoming, &mut scratch.sortable);
+                            ingest_sorted_incoming(
+                                state,
+                                weight,
+                                incoming,
+                                &mut scratch.entries,
+                                &mut scratch.boundaries,
+                            );
+                        }
+                    },
+                );
+        } else {
+            let values_per_block = rows * layout.max_block_len();
+            states
+                .par_iter_mut()
+                .zip(state_weights.par_iter_mut())
+                .with_min_len(64)
+                .enumerate()
+                .for_each_init(
+                    || RankKnotScratch::new_strided(values_per_block),
+                    |scratch, (position, (state, weight))| {
+                        scratch.incoming.clear();
+                        let (start, stride, len) = layout.span(position);
+                        if stride == 1 {
+                            for row in data.chunks_exact(input_numel) {
+                                scratch
+                                    .incoming
+                                    .extend(row[start..start + len].iter().map(|v| v.to_f32()));
+                            }
+                        } else {
+                            for row in data.chunks_exact(input_numel) {
+                                scratch
+                                    .incoming
+                                    .extend((0..len).map(|k| row[start + k * stride].to_f32()));
+                            }
+                        }
+                        sort_f32_total(&mut scratch.incoming, &mut scratch.sortable);
+                        ingest_sorted_incoming(
+                            state,
+                            weight,
+                            &scratch.incoming,
+                            &mut scratch.entries,
+                            &mut scratch.boundaries,
+                        );
+                    },
+                );
+        }
         *sample_count = sample_count.saturating_add(rows as u64);
     }
 
@@ -335,20 +395,59 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// `index_of` maps a dense offset in `0..len` to a flat block index. `merge_all` uses the
     /// identity so it does not allocate an index vector; `merge_cells` passes the caller's
     /// selection.
-    fn merge_n(&self, len: usize, index_of: &impl Fn(usize) -> usize) -> Result<Self> {
+    fn merge_n(&self, len: usize, index_of: &(impl Fn(usize) -> usize + Sync)) -> Result<Self> {
         let mut merged = RankKnotStorage::with_config(&[1], self.config);
         if len == 0 {
             return Ok(merged);
         }
-        let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
-        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-        let (state, weight) = self.merge_range(0, len, index_of, &mut entries, &mut boundaries)?;
+        let (state, weight) = if len >= PARALLEL_MERGE_MIN_BLOCKS {
+            self.merge_range_parallel(0, len, index_of)?
+        } else {
+            let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
+            let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+            self.merge_range(0, len, index_of, &mut entries, &mut boundaries)?
+        };
         // A scalar merged digest receives one observation per represented source observation,
         // so future scalar updates continue with the same old/new weighting.
         merged.states[0] = state;
         merged.state_weights[0] = weight;
         merged.sample_count = weight;
         Ok(merged)
+    }
+
+    /// Parallel top-level fan-out of the `MERGE_FANIN`-way reduction tree.
+    ///
+    /// Each Rayon worker reuses one 32 KiB support buffer across the subtrees it handles, then
+    /// the root combines the `MERGE_FANIN` partial summaries.
+    fn merge_range_parallel(
+        &self,
+        base: usize,
+        len: usize,
+        index_of: &(impl Fn(usize) -> usize + Sync),
+    ) -> Result<(RankKnotState, u64)> {
+        let mut ranges = [(0_usize, 0_usize); MERGE_FANIN];
+        let mut cursor = 0;
+        for (slot, range) in ranges.iter_mut().enumerate() {
+            let slots_left = MERGE_FANIN - slot;
+            let take = (len - cursor).div_ceil(slots_left);
+            *range = (base + cursor, take);
+            cursor += take;
+        }
+        debug_assert_eq!(cursor, len);
+
+        let parts: Vec<(RankKnotState, u64)> = ranges
+            .par_iter()
+            .map_init(
+                || (Vec::with_capacity(MERGE_ENTRY_BUDGET), [0_usize; RANK_KNOT_K - 1]),
+                |(entries, boundaries), &(chunk_base, chunk_len)| {
+                    self.merge_range(chunk_base, chunk_len, index_of, entries, boundaries)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
+        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+        Ok(compress_support(&parts, &mut entries, &mut boundaries))
     }
 
     fn merge_range(
@@ -400,47 +499,60 @@ impl<T: TensorValue> RankKnotStorage<T> {
         self.flush();
         let mut filtered = RankKnotStorage::with_layout(self.layout.clone(), self.config);
         filtered.sample_count = self.sample_count;
-        filtered.state_weights.clone_from(&self.state_weights);
 
-        let mut entries = Vec::with_capacity(RANK_KNOT_K);
-        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-        for (position, state) in self.states.iter().enumerate() {
-            entries.clear();
-            for index in 0..RANK_KNOT_K {
-                let count = state.counts[index];
-                if count == 0 || !state.values[index].is_nonzero() {
-                    continue;
-                }
-                entries.push(Entry {
-                    value: state.values[index],
-                    weight: u64::from(count),
-                    pure: state.pure_mask & (1_u64 << index) != 0,
-                });
-            }
+        filtered
+            .states
+            .par_iter_mut()
+            .zip(filtered.state_weights.par_iter_mut())
+            .zip(self.states.par_iter().zip(self.state_weights.par_iter()))
+            .with_min_len(64)
+            .for_each_init(
+                || (Vec::with_capacity(RANK_KNOT_K), [0_usize; RANK_KNOT_K - 1]),
+                |(entries, boundaries), ((target, target_weight), (state, &obs_weight))| {
+                    entries.clear();
+                    let total = count_total(state);
+                    let mut surviving_weight = 0_u64;
+                    for index in 0..RANK_KNOT_K {
+                        let count = state.counts[index];
+                        if count == 0 {
+                            break;
+                        }
+                        if !state.values[index].is_nonzero() {
+                            continue;
+                        }
+                        let weight = population_weight(count, obs_weight, total);
+                        surviving_weight = surviving_weight.saturating_add(weight);
+                        entries.push(Entry {
+                            value: state.values[index],
+                            weight,
+                            pure: state.pure_mask & (1_u64 << index) != 0,
+                        });
+                    }
 
-            let target = &mut filtered.states[position];
-            if entries.is_empty() {
-                // Nothing survived. Leave the default empty state, whose queries answer 0.0,
-                // and pin the extrema to zero rather than leaving the ±inf sentinels.
-                target.min = 0.0;
-                target.max = 0.0;
-                continue;
-            }
+                    *target_weight = surviving_weight;
+                    if entries.is_empty() {
+                        // Nothing survived. Leave the default empty state, whose queries answer 0.0,
+                        // and pin the extrema to zero rather than leaving the ±inf sentinels.
+                        target.min = 0.0;
+                        target.max = 0.0;
+                        return;
+                    }
 
-            // Prefer the original extremum when it was not itself a zero, so filtering does
-            // not pull the reported range in to the outermost surviving knot.
-            target.min = if state.min.is_nonzero() {
-                state.min
-            } else {
-                entries[0].value
-            };
-            target.max = if state.max.is_nonzero() {
-                state.max
-            } else {
-                entries[entries.len() - 1].value
-            };
-            compress_and_store(&entries, target, &mut boundaries);
-        }
+                    // Prefer the original extremum when it was not itself a zero, so filtering does
+                    // not pull the reported range in to the outermost surviving knot.
+                    target.min = if state.min.is_nonzero() {
+                        state.min
+                    } else {
+                        entries[0].value
+                    };
+                    target.max = if state.max.is_nonzero() {
+                        state.max
+                    } else {
+                        entries[entries.len() - 1].value
+                    };
+                    compress_and_store(entries, target, boundaries);
+                },
+            );
         filtered
     }
 
@@ -569,11 +681,35 @@ fn validate_state(state: &RankKnotState, weight: u64, position: usize) -> Result
             "position {position}: knot counts sum to {total}, inconsistent with observation weight {weight}"
         )));
     }
+    if state.min.is_nan() || state.max.is_nan() {
+        return Err(invalid_data(format!(
+            "position {position}: extrema contain NaN, which RankKnot does not support"
+        )));
+    }
+    if state.pure_mask >> RANK_KNOT_K != 0 {
+        return Err(invalid_data(format!(
+            "position {position}: pure_mask has bits set outside active knot range"
+        )));
+    }
 
+    let mut first: Option<f32> = None;
     let mut previous: Option<f32> = None;
+    let mut seen_zero = false;
     for index in 0..RANK_KNOT_K {
+        let is_pure = state.pure_mask & (1_u64 << index) != 0;
         if state.counts[index] == 0 {
+            seen_zero = true;
+            if is_pure {
+                return Err(invalid_data(format!(
+                    "position {position}: inactive knot {index} has purity bit set"
+                )));
+            }
             continue;
+        }
+        if seen_zero {
+            return Err(invalid_data(format!(
+                "position {position}: active knots are not contiguous at index {index}"
+            )));
         }
         let value = state.values[index];
         if value.is_nan() {
@@ -581,12 +717,28 @@ fn validate_state(state: &RankKnotState, weight: u64, position: usize) -> Result
                 "position {position}: knot {index} is NaN, which RankKnot does not support"
             )));
         }
+        if !value.is_finite() && !is_pure {
+            return Err(invalid_data(format!(
+                "position {position}: non-finite knot {index} must be marked pure"
+            )));
+        }
         if previous.is_some_and(|previous| previous.total_cmp(&value).is_gt()) {
             return Err(invalid_data(format!(
                 "position {position}: knot values are not in ascending order at index {index}"
             )));
         }
+        if first.is_none() {
+            first = Some(value);
+        }
         previous = Some(value);
+    }
+    if let (Some(first_value), Some(last_value)) = (first, previous)
+        && (state.min > first_value || last_value > state.max)
+    {
+        return Err(invalid_data(format!(
+            "position {position}: extrema [{}, {}] do not bound active knots [{first_value}, {last_value}]",
+            state.min, state.max
+        )));
     }
     Ok(())
 }
@@ -672,6 +824,11 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
     fn update(&mut self, data: &[T]) -> Result<()> {
         let input_numel = self.layout.input_numel();
         check_sample_len(data.len(), input_numel)?;
+        if T::contains_nan(data) {
+            return Err(crate::Error::InvalidInput {
+                reason: "NaN values are not supported by RankKnot",
+            });
+        }
         if self.buffer_rows == 0 {
             Self::process_batch(
                 &self.layout,
@@ -711,26 +868,47 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         self.flush();
         self.states
             .par_iter()
+            .with_min_len(64)
             .map(|state| query(state, q))
             .collect()
     }
 
     fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
         self.flush();
-        qs.iter()
-            .map(|&q| {
-                self.states
-                    .par_iter()
-                    .map(|state| query(state, q))
-                    .collect()
-            })
-            .collect()
+        if qs.is_empty() {
+            return Vec::new();
+        }
+        if qs.len() == 1 {
+            return vec![self.quantile(qs[0])];
+        }
+        let n_states = self.states.len();
+        let n_qs = qs.len();
+        // Evaluate all requested probabilities for each state in a single parallel pass so
+        // every 272-byte state is streamed from memory once and `count_total` is computed once.
+        let mut per_state = vec![0.0_f32; n_states * n_qs];
+        per_state
+            .par_chunks_mut(n_qs)
+            .zip(self.states.par_iter())
+            .with_min_len(64)
+            .for_each(|(dst, state)| {
+                query_many(state, qs, dst);
+            });
+
+        let mut results = vec![vec![0.0_f32; n_states]; n_qs];
+        for (state_idx, row) in per_state.chunks_exact(n_qs).enumerate() {
+            for (q_idx, &val) in row.iter().enumerate() {
+                results[q_idx][state_idx] = val;
+            }
+        }
+        results
     }
 
     fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
         self.flush();
-        Ok(qs.iter().map(|&q| query(&self.states[idx], q)).collect())
+        let mut out = vec![0.0_f32; qs.len()];
+        query_many(&self.states[idx], qs, &mut out);
+        Ok(out)
     }
 
     fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
@@ -750,11 +928,13 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(self
             .states
             .par_iter()
+            .with_min_len(64)
             .map(|state| {
                 if state.counts[0] == 0 {
                     return crate::Distribution::Unknown;
                 }
-                crate::distribution::classify(|q| query(state, q))
+                let total = count_total(state) as f64;
+                crate::distribution::classify(|q| query_with_total(state, total, q))
             })
             .collect())
     }
@@ -795,14 +975,162 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
     }
 }
 
+fn ingest_sorted_incoming(
+    state: &mut RankKnotState,
+    weight: &mut u64,
+    incoming: &[f32],
+    entries: &mut Vec<Entry>,
+    boundaries: &mut [usize; RANK_KNOT_K - 1],
+) {
+    let minimum = incoming[0];
+    let maximum = incoming[incoming.len() - 1];
+    let old_count = *weight;
+    let (total, max_pure) = merge_old_and_incoming(state, old_count, incoming, entries);
+    if old_count == 0 {
+        state.min = minimum;
+        state.max = maximum;
+    } else {
+        update_min(&mut state.min, minimum);
+        update_max(&mut state.max, maximum);
+    }
+    compress_and_store_with_hints(entries, total, max_pure, state, boundaries);
+    *weight = weight.saturating_add(incoming.len() as u64);
+}
+
+/// Order-preserving bijection from `f32` to `u32` matching `f32::total_cmp`.
+/// Maps `-0.0` (`0x7fff_ffff`) strictly below `+0.0` (`0x8000_0000`).
+#[inline(always)]
+fn f32_to_sortable_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+#[inline(always)]
+fn sortable_u32_to_f32(u: u32) -> f32 {
+    let mask = (u >> 31).wrapping_sub(1) | 0x8000_0000;
+    f32::from_bits(u ^ mask)
+}
+
+/// Sort `values` in ascending `f32::total_cmp` order.
+///
+/// Uses Green's 60-comparator branchless sorting network for the default 16-element batch
+/// and integer-key sorting for other lengths.
+fn sort_f32_total(values: &mut [f32], sortable: &mut Vec<u32>) {
+    let len = values.len();
+    if len <= 1 {
+        return;
+    }
+    if len == 16 {
+        let mut keys = [0_u32; 16];
+        for (dst, &v) in keys.iter_mut().zip(values.iter()) {
+            *dst = f32_to_sortable_u32(v);
+        }
+        sort_network_16(&mut keys);
+        for (dst, &k) in values.iter_mut().zip(keys.iter()) {
+            *dst = sortable_u32_to_f32(k);
+        }
+        return;
+    }
+    sortable.clear();
+    sortable.extend(values.iter().map(|&v| f32_to_sortable_u32(v)));
+    sortable.sort_unstable();
+    for (dst, &k) in values.iter_mut().zip(sortable.iter()) {
+        *dst = sortable_u32_to_f32(k);
+    }
+}
+
+#[inline(always)]
+fn cmp_swap(a: &mut [u32; 16], i: usize, j: usize) {
+    let x = a[i];
+    let y = a[j];
+    a[i] = x.min(y);
+    a[j] = x.max(y);
+}
+
+/// Green's 60-comparator branchless sorting network for 16 elements.
+#[inline]
+fn sort_network_16(a: &mut [u32; 16]) {
+    cmp_swap(a, 0, 1);
+    cmp_swap(a, 2, 3);
+    cmp_swap(a, 4, 5);
+    cmp_swap(a, 6, 7);
+    cmp_swap(a, 8, 9);
+    cmp_swap(a, 10, 11);
+    cmp_swap(a, 12, 13);
+    cmp_swap(a, 14, 15);
+
+    cmp_swap(a, 0, 2);
+    cmp_swap(a, 4, 6);
+    cmp_swap(a, 8, 10);
+    cmp_swap(a, 12, 14);
+    cmp_swap(a, 1, 3);
+    cmp_swap(a, 5, 7);
+    cmp_swap(a, 9, 11);
+    cmp_swap(a, 13, 15);
+
+    cmp_swap(a, 0, 4);
+    cmp_swap(a, 8, 12);
+    cmp_swap(a, 1, 5);
+    cmp_swap(a, 9, 13);
+    cmp_swap(a, 2, 6);
+    cmp_swap(a, 10, 14);
+    cmp_swap(a, 3, 7);
+    cmp_swap(a, 11, 15);
+
+    cmp_swap(a, 0, 8);
+    cmp_swap(a, 1, 9);
+    cmp_swap(a, 2, 10);
+    cmp_swap(a, 3, 11);
+    cmp_swap(a, 4, 12);
+    cmp_swap(a, 5, 13);
+    cmp_swap(a, 6, 14);
+    cmp_swap(a, 7, 15);
+
+    cmp_swap(a, 5, 10);
+    cmp_swap(a, 6, 9);
+    cmp_swap(a, 3, 12);
+    cmp_swap(a, 13, 14);
+    cmp_swap(a, 7, 11);
+    cmp_swap(a, 1, 2);
+    cmp_swap(a, 4, 8);
+
+    cmp_swap(a, 1, 4);
+    cmp_swap(a, 7, 13);
+    cmp_swap(a, 2, 8);
+    cmp_swap(a, 11, 14);
+
+    cmp_swap(a, 2, 4);
+    cmp_swap(a, 5, 6);
+    cmp_swap(a, 9, 10);
+    cmp_swap(a, 11, 13);
+    cmp_swap(a, 3, 8);
+    cmp_swap(a, 7, 12);
+
+    cmp_swap(a, 6, 8);
+    cmp_swap(a, 10, 12);
+    cmp_swap(a, 3, 5);
+    cmp_swap(a, 7, 9);
+
+    cmp_swap(a, 3, 4);
+    cmp_swap(a, 5, 6);
+    cmp_swap(a, 7, 8);
+    cmp_swap(a, 9, 10);
+    cmp_swap(a, 11, 12);
+
+    cmp_swap(a, 6, 7);
+    cmp_swap(a, 8, 9);
+}
+
 fn merge_old_and_incoming(
     state: &RankKnotState,
     old_count: u64,
     incoming: &[f32],
     output: &mut Vec<Entry>,
-) {
+) -> (u64, u64) {
     output.clear();
     if old_count == 0 {
+        let mut max_pure = 0_u64;
         for &value in incoming {
             push_coalesced(
                 output,
@@ -812,45 +1140,88 @@ fn merge_old_and_incoming(
                     pure: true,
                 },
             );
+            let w = output.last().unwrap().weight;
+            if w > max_pure {
+                max_pure = w;
+            }
         }
-        return;
+        return (incoming.len() as u64, max_pure);
     }
     let count_total = count_total(state);
+    let scaled = old_count > count_total;
     let mut old_index = 0;
     let mut new_index = 0;
-    while old_index < RANK_KNOT_K || new_index < incoming.len() {
-        while old_index < RANK_KNOT_K && state.counts[old_index] == 0 {
+    let incoming_len = incoming.len();
+    let mut total = 0_u64;
+    let mut max_pure = 0_u64;
+    // Fast two-way merge while both streams have remaining elements.
+    while old_index < RANK_KNOT_K && state.counts[old_index] != 0 && new_index < incoming_len {
+        let old_val = state.values[old_index];
+        let new_val = incoming[new_index];
+        let entry = if old_val <= new_val {
+            let count = state.counts[old_index];
+            let weight = if scaled {
+                population_weight(count, old_count, count_total)
+            } else {
+                u64::from(count)
+            };
+            let pure = state.pure_mask & (1_u64 << old_index) != 0;
             old_index += 1;
-        }
-        let take_old = old_index < RANK_KNOT_K
-            && (new_index == incoming.len()
-                || state.values[old_index]
-                    .total_cmp(&incoming[new_index])
-                    .is_le());
-        if take_old {
-            push_coalesced(
-                output,
-                Entry {
-                    value: state.values[old_index],
-                    weight: population_weight(state.counts[old_index], old_count, count_total),
-                    pure: state.pure_mask & (1_u64 << old_index) != 0,
-                },
-            );
-            old_index += 1;
-        } else if new_index < incoming.len() {
-            push_coalesced(
-                output,
-                Entry {
-                    value: incoming[new_index],
-                    weight: 1,
-                    pure: true,
-                },
-            );
-            new_index += 1;
+            Entry {
+                value: old_val,
+                weight,
+                pure,
+            }
         } else {
-            break;
+            new_index += 1;
+            Entry {
+                value: new_val,
+                weight: 1,
+                pure: true,
+            }
+        };
+        total = total.saturating_add(entry.weight);
+        push_coalesced(output, entry);
+        let last = output.last().unwrap();
+        if last.pure && last.weight > max_pure {
+            max_pure = last.weight;
         }
     }
+    while old_index < RANK_KNOT_K && state.counts[old_index] != 0 {
+        let count = state.counts[old_index];
+        let weight = if scaled {
+            population_weight(count, old_count, count_total)
+        } else {
+            u64::from(count)
+        };
+        let entry = Entry {
+            value: state.values[old_index],
+            weight,
+            pure: state.pure_mask & (1_u64 << old_index) != 0,
+        };
+        old_index += 1;
+        total = total.saturating_add(entry.weight);
+        push_coalesced(output, entry);
+        let last = output.last().unwrap();
+        if last.pure && last.weight > max_pure {
+            max_pure = last.weight;
+        }
+    }
+    while new_index < incoming_len {
+        let entry = Entry {
+            value: incoming[new_index],
+            weight: 1,
+            pure: true,
+        };
+        new_index += 1;
+        total = total.saturating_add(1);
+        push_coalesced(output, entry);
+        let last = output.last().unwrap();
+        if last.pure && last.weight > max_pure {
+            max_pure = last.weight;
+        }
+    }
+    (total, max_pure)
 }
 
 fn push_coalesced(entries: &mut Vec<Entry>, entry: Entry) {
@@ -886,7 +1257,7 @@ fn compress_support(
         for index in 0..RANK_KNOT_K {
             let count = state.counts[index];
             if count == 0 {
-                continue;
+                break;
             }
             entries.push(Entry {
                 value: state.values[index],
@@ -926,52 +1297,70 @@ fn compress_and_store(
     state: &mut RankKnotState,
     boundaries: &mut [usize; RANK_KNOT_K - 1],
 ) {
-    let (total, boundary_count) = make_boundaries(entries, boundaries);
-    *state = RankKnotState {
-        min: state.min,
-        max: state.max,
-        ..RankKnotState::default()
-    };
+    let mut total = 0_u64;
+    let mut max_pure = 0_u64;
+    for entry in entries {
+        total = total.saturating_add(entry.weight);
+        if entry.pure && entry.weight > max_pure {
+            max_pure = entry.weight;
+        }
+    }
+    compress_and_store_with_hints(entries, total, max_pure, state, boundaries);
+}
+
+fn compress_and_store_with_hints(
+    entries: &[Entry],
+    total: u64,
+    max_pure: u64,
+    state: &mut RankKnotState,
+    boundaries: &mut [usize; RANK_KNOT_K - 1],
+) {
+    let boundary_count = make_boundaries(entries, total, max_pure, boundaries);
+    state.pure_mask = 0;
     if total == 0 {
-        // No weighted support. The reset state above is already the correct empty summary.
+        state.values = [0.0; RANK_KNOT_K];
+        state.counts = [0; RANK_KNOT_K];
         return;
     }
 
     let mut start = 0;
     let mut pending: Option<Entry> = None;
-    let mut counts = [0_u64; RANK_KNOT_K];
     let mut output_index = 0;
+
+    if total <= u64::from(u32::MAX) {
+        // Common fast path: total mass fits in `u32`, so no knot count can overflow and no
+        // halving pass is needed.
+        for end in boundaries[..boundary_count]
+            .iter()
+            .copied()
+            .chain(std::iter::once(entries.len()))
+        {
+            let representative = build_representative(entries, start, end);
+            if let Some(previous) = pending.as_mut()
+                && previous.value == representative.value
+            {
+                previous.weight = previous.weight.saturating_add(representative.weight);
+                previous.pure &= representative.pure;
+            } else if let Some(previous) = pending.replace(representative) {
+                store_representative_u32(state, previous, &mut output_index);
+            }
+            start = end;
+        }
+        if let Some(previous) = pending {
+            store_representative_u32(state, previous, &mut output_index);
+        }
+        state.values[output_index..].fill(0.0);
+        state.counts[output_index..].fill(0);
+        return;
+    }
+
+    let mut counts = [0_u64; RANK_KNOT_K];
     for end in boundaries[..boundary_count]
         .iter()
         .copied()
         .chain(std::iter::once(entries.len()))
     {
-        let pure = end == start + 1 && entries[start].pure;
-        let (mass, value) = if pure {
-            (entries[start].weight, entries[start].value)
-        } else {
-            let (mass, moment) =
-                entries[start..end]
-                    .iter()
-                    .fold((0_u64, 0.0_f64), |(mass, moment), entry| {
-                        (
-                            mass.saturating_add(entry.weight),
-                            moment + entry.value as f64 * entry.weight as f64,
-                        )
-                    });
-            let value = if entries[start].value.is_finite() {
-                (moment / mass as f64) as f32
-            } else {
-                entries[start].value
-            };
-            (mass, value)
-        };
-        debug_assert!(value.is_finite() || pure);
-        let representative = Entry {
-            value,
-            weight: mass,
-            pure,
-        };
+        let representative = build_representative(entries, start, end);
         if let Some(previous) = pending.as_mut()
             && previous.value == representative.value
         {
@@ -985,16 +1374,65 @@ fn compress_and_store(
     if let Some(previous) = pending {
         store_representative(state, &mut counts, previous, &mut output_index);
     }
+    state.values[output_index..].fill(0.0);
 
     // Halve every count, rounding up so no active knot reaches zero, until the largest fits.
-    let largest = counts.iter().copied().max().unwrap_or(0);
+    let largest = counts[..output_index].iter().copied().max().unwrap_or(0);
     let mut shift = 0;
     while largest.div_ceil(1_u64 << shift) > u64::from(u32::MAX) {
         shift += 1;
     }
-    for (slot, &count) in state.counts.iter_mut().zip(&counts) {
+    for (slot, &count) in state.counts[..output_index]
+        .iter_mut()
+        .zip(&counts[..output_index])
+    {
         *slot = count.div_ceil(1_u64 << shift) as u32;
     }
+    state.counts[output_index..].fill(0);
+}
+
+#[inline(always)]
+fn build_representative(entries: &[Entry], start: usize, end: usize) -> Entry {
+    if end == start + 1 {
+        let entry = entries[start];
+        debug_assert!(entry.value.is_finite() || entry.pure);
+        return entry;
+    }
+    let (mass, moment) =
+        entries[start..end]
+            .iter()
+            .fold((0_u64, 0.0_f64), |(mass, moment), entry| {
+                (
+                    mass.saturating_add(entry.weight),
+                    moment + entry.value as f64 * entry.weight as f64,
+                )
+            });
+    let value = if entries[start].value.is_finite() {
+        (moment / mass as f64) as f32
+    } else {
+        entries[start].value
+    };
+    debug_assert!(value.is_finite());
+    Entry {
+        value,
+        weight: mass,
+        pure: false,
+    }
+}
+
+#[inline]
+fn store_representative_u32(
+    state: &mut RankKnotState,
+    representative: Entry,
+    output_index: &mut usize,
+) {
+    debug_assert!(representative.weight != 0);
+    state.values[*output_index] = representative.value;
+    state.counts[*output_index] = representative.weight as u32;
+    if representative.pure {
+        state.pure_mask |= 1_u64 << *output_index;
+    }
+    *output_index += 1;
 }
 
 fn store_representative(
@@ -1012,41 +1450,120 @@ fn store_representative(
     *output_index += 1;
 }
 
-fn make_boundaries(entries: &[Entry], boundaries: &mut [usize; RANK_KNOT_K - 1]) -> (u64, usize) {
-    let total = entries.iter().map(|entry| entry.weight).sum();
+/// Precomputed `sin²(π * cut / (2 * RANK_KNOT_K))` for `cut = 1..RANK_KNOT_K`.
+#[allow(clippy::excessive_precision)]
+const ARCSINE_TARGETS: [f64; RANK_KNOT_K - 1] = [
+    2.40763666390155688e-03,
+    9.60735979838477604e-03,
+    2.15298321338955670e-02,
+    3.80602337443566169e-02,
+    5.90393678258224752e-02,
+    8.42651938487273544e-02,
+    1.13494773318631517e-01,
+    1.46446609406726241e-01,
+    1.82803357918177256e-01,
+    2.22214883490198883e-01,
+    2.64301631587001096e-01,
+    3.08658283817455081e-01,
+    3.54857661372768807e-01,
+    4.02454838991935848e-01,
+    4.50991429835219615e-01,
+    4.99999999999999889e-01,
+    5.49008570164780330e-01,
+    5.97545161008064207e-01,
+    6.45142338627231027e-01,
+    6.91341716182544919e-01,
+    7.35698368412998960e-01,
+    7.77785116509800978e-01,
+    8.17196642081822744e-01,
+    8.53553390593273731e-01,
+    8.86505226681368552e-01,
+    9.15734806151272562e-01,
+    9.40960632174177469e-01,
+    9.61939766255643369e-01,
+    9.78470167866104523e-01,
+    9.90392640201615104e-01,
+    9.97592363336098464e-01,
+];
+
+fn make_boundaries(
+    entries: &[Entry],
+    total: u64,
+    max_pure: u64,
+    boundaries: &mut [usize; RANK_KNOT_K - 1],
+) -> usize {
     if entries.len() <= RANK_KNOT_K {
         for (slot, boundary) in boundaries.iter_mut().zip(1..entries.len()) {
             *slot = boundary;
         }
-        return (total, entries.len() - 1);
+        return entries.len() - 1;
     }
-    let mut boundary_count = 0;
+
     // Infinities are indivisible singleton groups and must never enter a mean.
-    // Targets are ordered, so boundaries can be emitted in order without sorting.
-    let positive_infinity = entries
+    let has_neg_inf = entries
+        .first()
+        .is_some_and(|entry| entry.value == f32::NEG_INFINITY);
+    let has_pos_inf = entries
         .last()
         .is_some_and(|entry| entry.value == f32::INFINITY);
-    if entries
-        .first()
-        .is_some_and(|entry| entry.value == f32::NEG_INFINITY)
-    {
+    let lo = usize::from(has_neg_inf);
+    let hi = entries.len() - usize::from(has_pos_inf);
+    let budget = RANK_KNOT_K - lo - usize::from(has_pos_inf);
+
+    let mut finite_total = total;
+    if has_neg_inf {
+        finite_total = finite_total.saturating_sub(entries[0].weight);
+    }
+    if has_pos_inf {
+        finite_total = finite_total.saturating_sub(entries[entries.len() - 1].weight);
+    }
+
+    // Fast-reject heavy-atom scan in O(1) using `max_pure`. On continuous distributions
+    // `max_pure <= finite_total / budget`, so we skip the scan completely.
+    let threshold = finite_total / budget as u64;
+    if finite_total > 0 && max_pure > threshold {
+        let mut candidates = [0_usize; RANK_KNOT_K];
+        let mut cand_len = 0;
+        for (idx, entry) in entries.iter().enumerate().take(hi).skip(lo) {
+            if entry.pure && entry.weight > threshold {
+                candidates[cand_len] = idx;
+                cand_len += 1;
+            }
+        }
+        if cand_len > 0 {
+            return make_boundaries_with_heavy_atoms(
+                entries,
+                lo,
+                hi,
+                has_neg_inf,
+                has_pos_inf,
+                budget,
+                &mut candidates[..cand_len],
+                boundaries,
+            );
+        }
+    }
+
+    let mut boundary_count = 0;
+    if has_neg_inf {
         boundaries[boundary_count] = 1;
         boundary_count += 1;
     }
-    let target_limit = RANK_KNOT_K - 1 - usize::from(positive_infinity);
+    let target_limit = RANK_KNOT_K - 1 - usize::from(has_pos_inf);
     let mut index = 0;
     let mut before = 0_u64;
     let mut after = entries[0].weight;
-    for &q in arcsine_targets() {
-        let target = q * total as f64;
+    let total_f = total as f64;
+    for &q in &ARCSINE_TARGETS {
+        let target = q * total_f;
         while index + 1 < entries.len() && (after as f64) < target {
             before = after;
             index += 1;
             after = after.saturating_add(entries[index].weight);
         }
-        let before = before as f64;
-        let after = after as f64;
-        let boundary = if target - before <= after - target {
+        let before_f = before as f64;
+        let after_f = after as f64;
+        let boundary = if target - before_f <= after_f - target {
             index
         } else {
             index + 1
@@ -1060,31 +1577,285 @@ fn make_boundaries(entries: &[Entry], boundaries: &mut [usize; RANK_KNOT_K - 1])
             boundary_count += 1;
         }
     }
-    if positive_infinity
+    if has_pos_inf
         && (boundary_count == 0 || boundaries[boundary_count - 1] != entries.len() - 1)
     {
         boundaries[boundary_count] = entries.len() - 1;
         boundary_count += 1;
     }
-    (total, boundary_count)
+    boundary_count
 }
 
-fn arcsine_targets() -> &'static [f64; RANK_KNOT_K - 1] {
-    static TARGETS: OnceLock<[f64; RANK_KNOT_K - 1]> = OnceLock::new();
-    TARGETS.get_or_init(|| {
-        std::array::from_fn(|index| {
-            let cut = index + 1;
-            (std::f64::consts::PI * cut as f64 / (2.0 * RANK_KNOT_K as f64))
-                .sin()
-                .powi(2)
-        })
-    })
+#[inline]
+fn push_boundary(boundaries: &mut [usize; RANK_KNOT_K - 1], count: &mut usize, pos: usize) {
+    if *count == 0 || boundaries[*count - 1] != pos {
+        debug_assert!(*count < RANK_KNOT_K - 1);
+        boundaries[*count] = pos;
+        *count += 1;
+    }
+}
+
+/// Allocate dedicated singleton knots to heavy pure atoms and redistribute the remaining
+/// knot budget across the non-heavy segments proportionally to their mass.
+#[allow(clippy::too_many_arguments)]
+fn make_boundaries_with_heavy_atoms(
+    entries: &[Entry],
+    lo: usize,
+    hi: usize,
+    has_neg_inf: bool,
+    has_pos_inf: bool,
+    budget: usize,
+    candidates: &mut [usize],
+    boundaries: &mut [usize; RANK_KNOT_K - 1],
+) -> usize {
+    // Prioritize the heaviest pure atoms first.
+    candidates.sort_unstable_by(|&a, &b| {
+        entries[b]
+            .weight
+            .cmp(&entries[a].weight)
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Greedily accept heavy atoms while keeping `heavy_atoms + non_empty_segments <= budget`.
+    let mut accepted = [0_usize; RANK_KNOT_K];
+    let mut acc_len = 0;
+    for &cand in candidates.iter() {
+        let insert_at = accepted[..acc_len].partition_point(|&p| p < cand);
+        let mut trial = [0_usize; RANK_KNOT_K];
+        trial[..insert_at].copy_from_slice(&accepted[..insert_at]);
+        trial[insert_at] = cand;
+        trial[insert_at + 1..acc_len + 1].copy_from_slice(&accepted[insert_at..acc_len]);
+        let trial_len = acc_len + 1;
+
+        let mut seg_count = 0;
+        let mut cursor = lo;
+        for &h in &trial[..trial_len] {
+            if h > cursor {
+                seg_count += 1;
+            }
+            cursor = h + 1;
+        }
+        if cursor < hi {
+            seg_count += 1;
+        }
+        if trial_len + seg_count <= budget {
+            accepted[..trial_len].copy_from_slice(&trial[..trial_len]);
+            acc_len = trial_len;
+        }
+    }
+
+    // Collect non-heavy segments between the accepted heavy atoms.
+    #[derive(Clone, Copy, Default)]
+    struct Segment {
+        start: usize,
+        end: usize,
+        mass: u64,
+    }
+    let mut segments = [Segment::default(); RANK_KNOT_K];
+    let mut seg_len = 0;
+    let mut cursor = lo;
+    for &h in &accepted[..acc_len] {
+        if h > cursor {
+            let mass = entries[cursor..h]
+                .iter()
+                .fold(0_u64, |acc, e| acc.saturating_add(e.weight));
+            segments[seg_len] = Segment {
+                start: cursor,
+                end: h,
+                mass,
+            };
+            seg_len += 1;
+        }
+        cursor = h + 1;
+    }
+    if cursor < hi {
+        let mass = entries[cursor..hi]
+            .iter()
+            .fold(0_u64, |acc, e| acc.saturating_add(e.weight));
+        segments[seg_len] = Segment {
+            start: cursor,
+            end: hi,
+            mass,
+        };
+        seg_len += 1;
+    }
+
+    // Apportion `budget - acc_len` knots across the non-heavy segments (at least 1 each,
+    // capped by segment length, proportional to segment mass).
+    let mut alloc = [0_usize; RANK_KNOT_K];
+    for slot in alloc.iter_mut().take(seg_len) {
+        *slot = 1;
+    }
+    let mut extra = (budget - acc_len).saturating_sub(seg_len);
+    while extra > 0 {
+        let mut uncapped_mass = 0_u128;
+        for s in 0..seg_len {
+            if alloc[s] < segments[s].end - segments[s].start {
+                uncapped_mass += u128::from(segments[s].mass);
+            }
+        }
+        if uncapped_mass == 0 {
+            break;
+        }
+        let mut remainders = [0_u128; RANK_KNOT_K];
+        let mut assigned = 0_usize;
+        for s in 0..seg_len {
+            let cap = (segments[s].end - segments[s].start) - alloc[s];
+            if cap == 0 {
+                continue;
+            }
+            let num = (extra as u128) * u128::from(segments[s].mass);
+            let share = (num / uncapped_mass) as usize;
+            let give = share.min(cap);
+            alloc[s] += give;
+            assigned += give;
+            if alloc[s] < segments[s].end - segments[s].start {
+                remainders[s] = num % uncapped_mass;
+            }
+        }
+        extra -= assigned;
+        if extra > 0 {
+            let mut order = [0_usize; RANK_KNOT_K];
+            let mut order_len = 0;
+            for s in 0..seg_len {
+                if alloc[s] < segments[s].end - segments[s].start {
+                    order[order_len] = s;
+                    order_len += 1;
+                }
+            }
+            if order_len == 0 {
+                break;
+            }
+            order[..order_len].sort_unstable_by(|&a, &b| {
+                remainders[b]
+                    .cmp(&remainders[a])
+                    .then_with(|| segments[b].mass.cmp(&segments[a].mass))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut gave_any = false;
+            for &s in &order[..order_len] {
+                if extra == 0 {
+                    break;
+                }
+                alloc[s] += 1;
+                extra -= 1;
+                gave_any = true;
+            }
+            if !gave_any {
+                break;
+            }
+        }
+    }
+
+    // Emit boundaries in ascending order.
+    let mut boundary_count = 0;
+    if has_neg_inf {
+        push_boundary(boundaries, &mut boundary_count, 1);
+    }
+
+    let emit_segment = |seg: Segment,
+                        k: usize,
+                        boundaries: &mut [usize; RANK_KNOT_K - 1],
+                        boundary_count: &mut usize| {
+        let len = seg.end - seg.start;
+        if len <= k {
+            for pos in (seg.start + 1)..seg.end {
+                push_boundary(boundaries, boundary_count, pos);
+            }
+            return;
+        }
+        if k <= 1 || seg.mass == 0 {
+            return;
+        }
+        let touches_left_tail = seg.start == lo;
+        let touches_right_tail = seg.end == hi;
+        let mut index = seg.start;
+        let mut before = 0_u64;
+        let mut after = entries[seg.start].weight;
+        let k_f = k as f64;
+        for cut in 1..k {
+            let s = cut as f64 / k_f;
+            let q = match (touches_left_tail, touches_right_tail) {
+                (true, true) => (std::f64::consts::FRAC_PI_2 * s).sin().powi(2),
+                (true, false) => 1.0 - (std::f64::consts::FRAC_PI_2 * s).cos(),
+                (false, true) => (std::f64::consts::FRAC_PI_2 * s).sin(),
+                (false, false) => s,
+            };
+            let target = q * seg.mass as f64;
+            while index + 1 < seg.end && (after as f64) < target {
+                before = after;
+                index += 1;
+                after = after.saturating_add(entries[index].weight);
+            }
+            let boundary = if target - before as f64 <= after as f64 - target {
+                index
+            } else {
+                index + 1
+            };
+            if boundary > seg.start && boundary < seg.end {
+                push_boundary(boundaries, boundary_count, boundary);
+            }
+        }
+    };
+
+    let mut seg_idx = 0;
+    let mut pos_cursor = lo;
+    for &h in &accepted[..acc_len] {
+        if h > pos_cursor {
+            if pos_cursor > lo {
+                push_boundary(boundaries, &mut boundary_count, pos_cursor);
+            }
+            emit_segment(
+                segments[seg_idx],
+                alloc[seg_idx],
+                boundaries,
+                &mut boundary_count,
+            );
+            seg_idx += 1;
+        }
+        if h > lo {
+            push_boundary(boundaries, &mut boundary_count, h);
+        }
+        pos_cursor = h + 1;
+    }
+    if pos_cursor < hi {
+        if pos_cursor > lo {
+            push_boundary(boundaries, &mut boundary_count, pos_cursor);
+        }
+        emit_segment(
+            segments[seg_idx],
+            alloc[seg_idx],
+            boundaries,
+            &mut boundary_count,
+        );
+    }
+    if has_pos_inf {
+        push_boundary(boundaries, &mut boundary_count, entries.len() - 1);
+    }
+    boundary_count
 }
 
 fn query(state: &RankKnotState, q: f32) -> f32 {
     if state.counts[0] == 0 {
         return 0.0;
     }
+    let total = count_total(state) as f64;
+    query_with_total(state, total, q)
+}
+
+fn query_many(state: &RankKnotState, qs: &[f32], out: &mut [f32]) {
+    if state.counts[0] == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let total = count_total(state) as f64;
+    for (dst, &q) in out.iter_mut().zip(qs.iter()) {
+        *dst = query_with_total(state, total, q);
+    }
+}
+
+#[inline]
+fn query_with_total(state: &RankKnotState, total: f64, q: f32) -> f32 {
     if q.is_nan() {
         return f32::NAN;
     }
@@ -1094,16 +1865,14 @@ fn query(state: &RankKnotState, q: f32) -> f32 {
     if q >= 1.0 {
         return state.max;
     }
-    let total = count_total(state) as f64;
     let target = q as f64 * total;
-    let first = state.counts.iter().position(|&count| count != 0).unwrap();
     let mut previous_rank = 0.0_f64;
-    let mut previous_value = state.values[first];
+    let mut previous_value = state.min;
     let mut cumulative = 0_u64;
     for index in 0..RANK_KNOT_K {
         let count = u64::from(state.counts[index]);
         if count == 0 {
-            continue;
+            break;
         }
         let left = cumulative as f64;
         cumulative += count;
@@ -1127,17 +1896,7 @@ fn query(state: &RankKnotState, q: f32) -> f32 {
             previous_value = value;
         }
     }
-    interpolate(
-        previous_rank,
-        previous_value,
-        total,
-        state.values[first_active_from_end(state)],
-        target,
-    )
-}
-
-fn first_active_from_end(state: &RankKnotState) -> usize {
-    state.counts.iter().rposition(|&count| count != 0).unwrap()
+    interpolate(previous_rank, previous_value, total, state.max, target)
 }
 
 fn interpolate(left_q: f64, left: f32, right_q: f64, right: f32, q: f64) -> f32 {
@@ -1316,6 +2075,107 @@ mod tests {
                 state.values[index] = f32::NAN;
             },
             "NaN",
+        );
+        // NaN extrema, non-contiguous knots, unbound extrema, and stray purity bits.
+        assert_rejected(
+            |snapshot| snapshot.states[0].min = f32::NAN,
+            "extrema contain NaN",
+        );
+        assert_rejected(
+            |snapshot| snapshot.states[0].max = f32::NAN,
+            "extrema contain NaN",
+        );
+        assert_rejected(
+            |snapshot| {
+                let state = &mut snapshot.states[0];
+                state.counts[0] = 0;
+                state.pure_mask &= !1_u64;
+            },
+            "not contiguous",
+        );
+        assert_rejected(
+            |snapshot| snapshot.states[0].min = snapshot.states[0].values[0] + 1.0,
+            "do not bound active knots",
+        );
+        assert_rejected(
+            |snapshot| snapshot.states[0].max = snapshot.states[0].values[0] - 1.0,
+            "do not bound active knots",
+        );
+        assert_rejected(
+            |snapshot| snapshot.states[0].pure_mask |= 1_u64 << RANK_KNOT_K,
+            "outside active knot range",
+        );
+        assert_rejected(
+            |snapshot| {
+                let state = &mut snapshot.states[0];
+                state.values[0] = f32::NEG_INFINITY;
+                state.min = f32::NEG_INFINITY;
+                state.pure_mask &= !1_u64;
+            },
+            "must be marked pure",
+        );
+    }
+
+    #[test]
+    fn arcsine_targets_match_formula() {
+        for (index, &actual) in ARCSINE_TARGETS.iter().enumerate() {
+            let cut = index + 1;
+            let expected = (std::f64::consts::PI * cut as f64 / (2.0 * RANK_KNOT_K as f64))
+                .sin()
+                .powi(2);
+            assert!(
+                (actual - expected).abs() < 1e-15,
+                "cut {cut}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn heavy_atom_reallocates_remaining_knots_to_sparse_tail() {
+        let mut storage = RankKnotStorage::<f32>::with_config(&[1], RankKnotConfig::default());
+        for i in 0..10_000 {
+            let v = if i % 20 == 0 {
+                (i / 20) as f32 + 1.0
+            } else {
+                0.0
+            };
+            storage.update(&[v]).unwrap();
+        }
+        storage.flush();
+        let state = &storage.states[0];
+        let active_knots = state.counts.iter().filter(|&&c| c != 0).count();
+        assert!(
+            active_knots >= 24,
+            "expected heavy-atom reallocation to use most of the 32-knot budget, got {active_knots}"
+        );
+        assert_eq!(state.values[0], 0.0);
+        assert_ne!(state.pure_mask & 1, 0);
+    }
+
+    #[test]
+    fn outer_mixed_knot_interpolates_toward_exact_extrema() {
+        let mut storage = RankKnotStorage::<f32>::with_config(&[1], RankKnotConfig::default());
+        for i in 1..=2_000 {
+            storage.update(&[i as f32]).unwrap();
+        }
+        storage.flush();
+        let state = &storage.states[0];
+        // The first knot is mixed and its mean is above state.min (1.0).
+        assert_eq!(state.pure_mask & 1, 0);
+        let q_tiny = query(state, 1e-5);
+        assert!(
+            q_tiny >= state.min && q_tiny < state.values[0],
+            "expected tiny quantile {q_tiny} to interpolate between min {} and first knot {}",
+            state.min,
+            state.values[0]
+        );
+        let q_near_one = query(state, 1.0 - 1e-5);
+        let last = state.counts.iter().rposition(|&c| c != 0).unwrap();
+        assert!(
+            q_near_one > state.values[last] && q_near_one <= state.max,
+            "expected near-1 quantile {q_near_one} to interpolate between last knot {} and max {}",
+            state.values[last],
+            state.max
         );
     }
 

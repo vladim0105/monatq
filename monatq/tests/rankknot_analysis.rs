@@ -157,3 +157,24 @@ fn without_zeros_survives_a_snapshot_round_trip() {
         assert_eq!(restored.quantile(q), filtered.quantile(q), "q={q}");
     }
 }
+
+#[test]
+fn without_zeros_updates_weights_so_subsequent_merges_are_unbiased() {
+    // Position 0 has 10 nonzero observations (at 1000.0) and 990 zeros.
+    // Position 1 has 1000 nonzero observations (at 1.0).
+    let mut td = TensorDigest::<f32, RankKnot>::new(&[2]);
+    for i in 0..1_000 {
+        let v0 = if i < 10 { 1_000.0 } else { 0.0 };
+        td.update(&[v0, 1.0]).unwrap();
+    }
+    let mut filtered = td.without_zeros().unwrap();
+    assert_eq!(filtered.total_weight(0).unwrap(), 10);
+    assert_eq!(filtered.total_weight(1).unwrap(), 1_000);
+
+    // Merging must weight pos 0 as 10 observations and pos 1 as 1000, not 1000 vs 1000.
+    let mut merged = filtered.merge_all().unwrap();
+    assert_eq!(merged.sample_count(), 1_010);
+    assert_eq!(merged.quantile(0.5)[0], 1.0);
+    assert_eq!(merged.quantile(0.95)[0], 1.0);
+    assert_eq!(merged.quantile(0.995)[0], 1_000.0);
+}

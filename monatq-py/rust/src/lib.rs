@@ -16,6 +16,7 @@ fn to_py_err(error: monatq::Error) -> PyErr {
         monatq::Error::Unsupported { .. } => PyNotImplementedError::new_err(error.to_string()),
         monatq::Error::IndexOutOfBounds { .. } => PyIndexError::new_err(error.to_string()),
         monatq::Error::ShapeMismatch { .. }
+        | monatq::Error::InvalidInput { .. }
         | monatq::Error::InvalidConfig { .. }
         | monatq::Error::IncompatibleLayout { .. } => PyValueError::new_err(error.to_string()),
         monatq::Error::InvalidSnapshot(_) => PyValueError::new_err(error.to_string()),

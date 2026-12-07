@@ -328,7 +328,7 @@ impl BlockLayout {
         self.permuted_order(target, operation)
     }
 
-    fn each_element_is_a_block(&self) -> bool {
+    pub(crate) fn each_element_is_a_block(&self) -> bool {
         self.block_count == self.input_numel && self.singleton_blocks()
     }
 

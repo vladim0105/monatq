@@ -16,6 +16,11 @@ pub trait TensorValue: Copy + Send + Sync + 'static + PartialOrd {
     fn min_sentinel() -> Self;
     /// Sentinel used to initialise maximum trackers (should be the type's minimum value).
     fn max_sentinel() -> Self;
+    /// Returns `true` if `slice` contains any NaN value.
+    #[inline(always)]
+    fn contains_nan(_slice: &[Self]) -> bool {
+        false
+    }
 }
 
 impl TensorValue for f32 {
@@ -37,6 +42,27 @@ impl TensorValue for f32 {
     }
     fn max_sentinel() -> Self {
         f32::NEG_INFINITY
+    }
+    #[inline]
+    fn contains_nan(slice: &[Self]) -> bool {
+        // Unrolled chunk check lets LLVM vectorize to NEON/SSE/AVX unordered comparisons
+        // without branching on every scalar element.
+        let chunks = slice.chunks_exact(8);
+        let remainder = chunks.remainder();
+        for chunk in chunks {
+            let any_nan = chunk[0].is_nan()
+                | chunk[1].is_nan()
+                | chunk[2].is_nan()
+                | chunk[3].is_nan()
+                | chunk[4].is_nan()
+                | chunk[5].is_nan()
+                | chunk[6].is_nan()
+                | chunk[7].is_nan();
+            if any_nan {
+                return true;
+            }
+        }
+        remainder.iter().any(|v| v.is_nan())
     }
 }
 

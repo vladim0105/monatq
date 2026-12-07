@@ -26,6 +26,10 @@ pub enum Error {
     #[error("tensor sample has {actual} elements but this digest tracks {expected}")]
     ShapeMismatch { expected: usize, actual: usize },
 
+    /// A tensor sample contained an unsupported value (such as NaN).
+    #[error("invalid tensor input: {reason}")]
+    InvalidInput { reason: &'static str },
+
     /// A flat atomic-block index was outside the compact digest geometry.
     #[error("block index {index} is out of bounds for {numel} atomic blocks")]
     IndexOutOfBounds { index: usize, numel: usize },
@@ -88,6 +92,11 @@ impl Error {
     /// True when reshape or remap refused the layout because it would split or merge blocks.
     pub fn is_incompatible_layout(&self) -> bool {
         matches!(self, Self::IncompatibleLayout { .. })
+    }
+
+    /// True when a tensor sample contained an unsupported value such as NaN.
+    pub fn is_invalid_input(&self) -> bool {
+        matches!(self, Self::InvalidInput { .. })
     }
 
     /// Classify an I/O error raised while decoding snapshot bytes.

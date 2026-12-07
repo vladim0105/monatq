@@ -9,6 +9,17 @@ Notable changes to `monatq` are documented in this file.
 - **Reshape and remap.** `TensorDigest::reshape` changes the shape accepted by `update` without flushing or recompressing. `remap` changes that shape and the block grouping together. Elementwise digests accept any shape with the same element count. A blocked digest moves only when every block still covers the same elements. Splitting a pooled block, or merging blocks that are still separate, returns `Error::IncompatibleLayout` and leaves the digest unchanged. Pending rows stay in flat element order. Python: `digest.reshape(shape)` and `digest.remap(shape, blocks=None)`, both raising `ValueError`.
 - **Permute.** `TensorDigest::permute(axes)` reorders the tensor axes like numpy's `transpose(axes)` or torch's `permute`. Unlike `reshape` and `remap`, it moves elements: every element's summary and any rows still waiting to be compressed move with it, and nothing is flushed or recompressed. A block grouping follows its axis, so blocked digests are never rejected. `axes` must name every axis once (negative axes allowed); otherwise `Error::InvalidConfig` is returned and the digest is unchanged. Python: `digest.permute(axes)`, raising `ValueError`.
 
+### Changed
+
+- **RankKnot heavy-atom knot reallocation and outer-tail interpolation.** Pure atoms carrying more than one slot's share of finite mass (such as 95%-zero ReLU spikes) receive dedicated singleton knots and redistribute the remaining knot budget proportionally across non-heavy segments with tail-aware spacing. Mixed outer knots now interpolate toward the exact stored `min`/`max` extrema instead of plateauing at the outermost knot mean. On `backend_accuracy`, `95%-zero-activations` mean/max rank error drops by 17×/12.5× and `50%-zeros` max error drops by 20×.
+- **RankKnot throughput optimizations.** Elementwise flushes transpose 64-position L1 tiles and sort 16-element batches with a branchless sorting network; compression uses precomputed arcsine targets, a singleton representative fast path, and a `u32` count fast path; `quantiles` evaluates all probabilities in a single parallel pass per state; `without_zeros` and wide merges (`>= 256` blocks) run in parallel with Rayon. Update and query throughput improve by ~19–22% with identical retained heap.
+
+### Fixed
+
+- **RankKnot `without_zeros` weights.** `without_zeros` now updates per-block observation weights to the surviving nonzero population instead of retaining the pre-filtered weights, so subsequent `merge_all`, `update`, and `total_weight` calls are unbiased.
+- **RankKnot NaN input rejection.** `update` now rejects `NaN` samples immediately with `Error::InvalidInput` (`ValueError` in Python) without mutating digest state, instead of panicking later inside Rayon during `flush`.
+- **RankKnot snapshot validation.** Loading now rejects snapshots with `NaN` extrema, non-contiguous active knots, extrema that do not bound active knots, non-finite knots missing purity bits, or stray purity bits.
+
 ## [0.4.1]
 
 ### Changed
