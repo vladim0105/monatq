@@ -156,6 +156,14 @@ struct Entry {
     pure: bool,
 }
 
+impl Entry {
+    const ZERO: Self = Self {
+        value: 0.0,
+        weight: 0,
+        pure: false,
+    };
+}
+
 const _: () = assert!(std::mem::size_of::<Entry>() * MERGE_ENTRY_BUDGET == 32 * 1024);
 const _: () = assert!(MERGE_FANIN * RANK_KNOT_K == MERGE_ENTRY_BUDGET);
 
@@ -165,8 +173,11 @@ const TILE_POSITIONS: usize = 64;
 /// Minimum block count before `merge_range` fans out the top level across Rayon workers.
 const PARALLEL_MERGE_MIN_BLOCKS: usize = 256;
 
-/// Maximum buffered row count that uses a stack-allocated L1 transpose tile (4 KiB).
+/// Maximum buffered row count that uses stack-allocated L1 scratch (0 heap allocations).
 const STACK_TILE_MAX_ROWS: usize = 16;
+
+/// Stack entry buffer capacity for `rows <= STACK_TILE_MAX_ROWS` (48 entries = 768 bytes).
+const STACK_ENTRY_CAP: usize = RANK_KNOT_K + STACK_TILE_MAX_ROWS;
 
 struct RankKnotScratch {
     incoming: Vec<f32>,
@@ -178,6 +189,7 @@ struct RankKnotScratch {
 
 impl RankKnotScratch {
     fn new_tiled(rows: usize, tile_positions: usize) -> Self {
+        let on_stack = rows <= STACK_TILE_MAX_ROWS;
         Self {
             incoming: Vec::new(),
             sortable: if rows == 16 || rows <= 1 {
@@ -185,26 +197,39 @@ impl RankKnotScratch {
             } else {
                 Vec::with_capacity(rows)
             },
-            tile: if rows <= STACK_TILE_MAX_ROWS {
+            tile: if on_stack {
                 Vec::new()
             } else {
                 vec![0.0; tile_positions * rows]
             },
-            entries: Vec::with_capacity(RANK_KNOT_K + rows),
+            entries: if on_stack {
+                Vec::new()
+            } else {
+                vec![Entry::ZERO; RANK_KNOT_K + rows]
+            },
             boundaries: [0; RANK_KNOT_K - 1],
         }
     }
 
     fn new_strided(values_per_block: usize) -> Self {
+        let on_stack = values_per_block <= STACK_TILE_MAX_ROWS;
         Self {
-            incoming: Vec::with_capacity(values_per_block),
+            incoming: if on_stack {
+                Vec::new()
+            } else {
+                Vec::with_capacity(values_per_block)
+            },
             sortable: if values_per_block == 16 || values_per_block <= 1 {
                 Vec::new()
             } else {
                 Vec::with_capacity(values_per_block)
             },
             tile: Vec::new(),
-            entries: Vec::with_capacity(RANK_KNOT_K + values_per_block),
+            entries: if on_stack {
+                Vec::new()
+            } else {
+                vec![Entry::ZERO; RANK_KNOT_K + values_per_block]
+            },
             boundaries: [0; RANK_KNOT_K - 1],
         }
     }
@@ -294,6 +319,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
                         let chunk_len = state_chunk.len();
                         if rows <= STACK_TILE_MAX_ROWS {
                             let mut stack_tile = [[0.0_f32; STACK_TILE_MAX_ROWS]; TILE_POSITIONS];
+                            let mut stack_entries = [Entry::ZERO; STACK_ENTRY_CAP];
                             for (row_idx, row) in data.chunks_exact(input_numel).enumerate() {
                                 let src = &row[base..base + chunk_len];
                                 for (offset, &val) in src.iter().enumerate() {
@@ -309,7 +335,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
                                     state,
                                     old_overflow,
                                     incoming,
-                                    &mut scratch.entries,
+                                    &mut stack_entries,
                                     &mut scratch.boundaries,
                                 ) {
                                     new_overflows.lock().unwrap().push((pos, updated));
@@ -350,30 +376,61 @@ impl<T: TensorValue> RankKnotStorage<T> {
                 .for_each_init(
                     || RankKnotScratch::new_strided(values_per_block),
                     |scratch, (position, state)| {
-                        scratch.incoming.clear();
                         let (start, stride, len) = layout.span(position);
-                        if stride == 1 {
-                            for row in data.chunks_exact(input_numel) {
-                                scratch
-                                    .incoming
-                                    .extend(row[start..start + len].iter().map(|v| v.to_f32()));
-                            }
-                        } else {
-                            for row in data.chunks_exact(input_numel) {
-                                scratch
-                                    .incoming
-                                    .extend((0..len).map(|k| row[start + k * stride].to_f32()));
-                            }
-                        }
-                        sort_f32_total(&mut scratch.incoming, &mut scratch.sortable);
                         let old_overflow = overflow_weight_for(existing_overflows, position);
-                        if let Some(updated) = ingest_sorted_incoming(
-                            state,
-                            old_overflow,
-                            &scratch.incoming,
-                            &mut scratch.entries,
-                            &mut scratch.boundaries,
-                        ) {
+                        let updated = if values_per_block <= STACK_TILE_MAX_ROWS {
+                            let mut stack_in = [0.0_f32; STACK_TILE_MAX_ROWS];
+                            let mut stack_entries = [Entry::ZERO; STACK_ENTRY_CAP];
+                            let mut in_len = 0;
+                            if stride == 1 {
+                                for row in data.chunks_exact(input_numel) {
+                                    for &v in &row[start..start + len] {
+                                        stack_in[in_len] = v.to_f32();
+                                        in_len += 1;
+                                    }
+                                }
+                            } else {
+                                for row in data.chunks_exact(input_numel) {
+                                    for k in 0..len {
+                                        stack_in[in_len] = row[start + k * stride].to_f32();
+                                        in_len += 1;
+                                    }
+                                }
+                            }
+                            let incoming = &mut stack_in[..in_len];
+                            sort_f32_total(incoming, &mut scratch.sortable);
+                            ingest_sorted_incoming(
+                                state,
+                                old_overflow,
+                                incoming,
+                                &mut stack_entries,
+                                &mut scratch.boundaries,
+                            )
+                        } else {
+                            scratch.incoming.clear();
+                            if stride == 1 {
+                                for row in data.chunks_exact(input_numel) {
+                                    scratch
+                                        .incoming
+                                        .extend(row[start..start + len].iter().map(|v| v.to_f32()));
+                                }
+                            } else {
+                                for row in data.chunks_exact(input_numel) {
+                                    scratch
+                                        .incoming
+                                        .extend((0..len).map(|k| row[start + k * stride].to_f32()));
+                                }
+                            }
+                            sort_f32_total(&mut scratch.incoming, &mut scratch.sortable);
+                            ingest_sorted_incoming(
+                                state,
+                                old_overflow,
+                                &scratch.incoming,
+                                &mut scratch.entries,
+                                &mut scratch.boundaries,
+                            )
+                        };
+                        if let Some(updated) = updated {
                             new_overflows.lock().unwrap().push((position, updated));
                         }
                     },
@@ -1080,14 +1137,15 @@ fn ingest_sorted_incoming(
     state: &mut RankKnotState,
     old_overflow: Option<u64>,
     incoming: &[f32],
-    entries: &mut Vec<Entry>,
+    entries: &mut [Entry],
     boundaries: &mut [usize; RANK_KNOT_K - 1],
 ) -> Option<u64> {
     let minimum = incoming[0];
     let maximum = incoming[incoming.len() - 1];
     let stored_total = count_total(state);
     let old_count = old_overflow.unwrap_or(stored_total);
-    let (total, max_pure) = merge_old_and_incoming(state, stored_total, old_count, incoming, entries);
+    let (entry_len, total, max_pure) =
+        merge_old_and_incoming(state, stored_total, old_count, incoming, entries);
     if old_count == 0 {
         state.min = minimum;
         state.max = maximum;
@@ -1095,7 +1153,7 @@ fn ingest_sorted_incoming(
         update_min(&mut state.min, minimum);
         update_max(&mut state.max, maximum);
     }
-    compress_and_store_with_hints(entries, total, max_pure, state, boundaries);
+    compress_and_store_with_hints(&entries[..entry_len], total, max_pure, state, boundaries);
     let new_obs_weight = old_count.saturating_add(incoming.len() as u64);
     if new_obs_weight > count_total(state) {
         Some(new_obs_weight)
@@ -1234,26 +1292,26 @@ fn merge_old_and_incoming(
     stored_total: u64,
     old_count: u64,
     incoming: &[f32],
-    output: &mut Vec<Entry>,
-) -> (u64, u64) {
-    output.clear();
+    output: &mut [Entry],
+) -> (usize, u64, u64) {
+    let mut len = 0;
     if old_count == 0 {
         let mut max_pure = 0_u64;
         for &value in incoming {
-            push_coalesced(
+            let pure_w = push_coalesced(
                 output,
+                &mut len,
                 Entry {
                     value,
                     weight: 1,
                     pure: true,
                 },
             );
-            let w = output.last().unwrap().weight;
-            if w > max_pure {
-                max_pure = w;
+            if pure_w > max_pure {
+                max_pure = pure_w;
             }
         }
-        return (incoming.len() as u64, max_pure);
+        return (len, incoming.len() as u64, max_pure);
     }
     let scaled = old_count > stored_total;
     let mut old_index = 0;
@@ -1288,10 +1346,9 @@ fn merge_old_and_incoming(
             }
         };
         total = total.saturating_add(entry.weight);
-        push_coalesced(output, entry);
-        let last = output.last().unwrap();
-        if last.pure && last.weight > max_pure {
-            max_pure = last.weight;
+        let pure_w = push_coalesced(output, &mut len, entry);
+        if pure_w > max_pure {
+            max_pure = pure_w;
         }
     }
     while old_index < RANK_KNOT_K && state.counts[old_index] != 0 {
@@ -1308,10 +1365,9 @@ fn merge_old_and_incoming(
         };
         old_index += 1;
         total = total.saturating_add(entry.weight);
-        push_coalesced(output, entry);
-        let last = output.last().unwrap();
-        if last.pure && last.weight > max_pure {
-            max_pure = last.weight;
+        let pure_w = push_coalesced(output, &mut len, entry);
+        if pure_w > max_pure {
+            max_pure = pure_w;
         }
     }
     while new_index < incoming_len {
@@ -1322,23 +1378,25 @@ fn merge_old_and_incoming(
         };
         new_index += 1;
         total = total.saturating_add(1);
-        push_coalesced(output, entry);
-        let last = output.last().unwrap();
-        if last.pure && last.weight > max_pure {
-            max_pure = last.weight;
+        let pure_w = push_coalesced(output, &mut len, entry);
+        if pure_w > max_pure {
+            max_pure = pure_w;
         }
     }
-    (total, max_pure)
+    (len, total, max_pure)
 }
 
-fn push_coalesced(entries: &mut Vec<Entry>, entry: Entry) {
-    if let Some(last) = entries.last_mut()
-        && last.value == entry.value
-    {
+#[inline(always)]
+fn push_coalesced(entries: &mut [Entry], len: &mut usize, entry: Entry) -> u64 {
+    if *len > 0 && entries[*len - 1].value == entry.value {
+        let last = &mut entries[*len - 1];
         last.weight = last.weight.saturating_add(entry.weight);
         last.pure &= entry.pure;
+        if last.pure { last.weight } else { 0 }
     } else {
-        entries.push(entry);
+        entries[*len] = entry;
+        *len += 1;
+        if entry.pure { entry.weight } else { 0 }
     }
 }
 
