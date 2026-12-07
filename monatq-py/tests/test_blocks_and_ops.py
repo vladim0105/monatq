@@ -1,5 +1,5 @@
 """
-Kernel selection, the RankKnot default, and the operations it newly supports.
+Dtypes, block configurations, reshape/remap/permute, analysis, and snapshots.
 """
 
 import os
@@ -11,15 +11,10 @@ import pytest
 from monatq import BlockConfig, TensorDigest
 
 
-class TestKernelSelection:
-    def test_default_kernel_is_rankknot(self):
-        td = TensorDigest([4])
-        assert td.kernel == "rankknot"
-
+class TestDtypes:
     def test_both_dtypes_work(self):
         for dtype in ("float32", "int32"):
             td = TensorDigest([2], dtype=dtype)
-            assert td.kernel == "rankknot"
             assert td.dtype == dtype
 
 
@@ -199,7 +194,6 @@ class TestRankKnotOperations:
     def test_merge_all_works(self):
         merged = _filled().merge_all()
         assert merged.block_count == 1
-        assert merged.kernel == "rankknot"
 
     def test_without_zeros_recovers_spread_behind_a_zero_spike(self):
         td = TensorDigest([1])
@@ -236,7 +230,6 @@ class TestSnapshots:
             if os.path.exists(path):
                 os.remove(path)
 
-        assert restored.kernel == "rankknot"
         assert restored.dtype == dtype
         assert restored.quantile(0.5) == pytest.approx(expected)
 
@@ -244,7 +237,6 @@ class TestSnapshots:
         td = _filled()
         expected = td.quantile(0.5)
         restored = TensorDigest.from_bytes(td.to_bytes())
-        assert restored.kernel == "rankknot"
         assert restored.quantile(0.5) == pytest.approx(expected)
 
     def test_corrupt_bytes_raise_value_error(self):

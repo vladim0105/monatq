@@ -22,7 +22,7 @@ pub enum Error {
     #[error("block index {index} is out of bounds for {numel} atomic blocks")]
     IndexOutOfBounds { index: usize, numel: usize },
 
-    /// A kernel configuration value was rejected at construction time.
+    /// A configuration value was rejected at construction time.
     #[error("invalid configuration for {parameter}: {message}")]
     InvalidConfig {
         parameter: &'static str,
@@ -42,7 +42,7 @@ pub enum Error {
     /// The bytes offered to a loader are not a valid snapshot.
     ///
     /// Covers a foreign or corrupt payload, an encoding the running build cannot decode, and
-    /// state that violates a kernel invariant. Distinct from [`Self::Io`]: the bytes were
+    /// state that violates a digest invariant. Distinct from [`Self::Io`]: the bytes were
     /// read successfully, they just do not describe a digest this build can trust.
     #[error("invalid snapshot: {0}")]
     InvalidSnapshot(String),

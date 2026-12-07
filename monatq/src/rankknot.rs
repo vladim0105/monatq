@@ -110,10 +110,8 @@ fn invalid_data(message: impl Into<String>) -> crate::Error {
 
 /// The complete persistent summary for one tensor position.
 ///
-/// Every field is `f32` for every element type `T`. The crate-wide contract reports
-/// quantiles and extrema as `f32` regardless of the input type, and the t-digest kernel
-/// likewise keeps `f32` centroids for `i32` tensors, so widening this state would add cost
-/// without changing a single observable answer.
+/// Every field is `f32` for every element type `T`, since quantiles and extrema are always
+/// reported as `f32`.
 #[repr(C)]
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RankKnotState {
@@ -138,6 +136,11 @@ impl Default for RankKnotState {
             max: f32::NEG_INFINITY,
         }
     }
+}
+
+#[inline(always)]
+fn is_nonzero(value: f32) -> bool {
+    value.abs() > 1e-12
 }
 
 #[inline]
@@ -790,7 +793,7 @@ impl<T: TensorValue> TensorDigest<T> {
                         if count == 0 {
                             break;
                         }
-                        if !state.values[index].is_nonzero() {
+                        if !is_nonzero(state.values[index]) {
                             continue;
                         }
                         let weight = population_weight(count, obs_weight, total);
@@ -812,12 +815,12 @@ impl<T: TensorValue> TensorDigest<T> {
 
                     // Prefer the original extremum when it was not itself a zero, so filtering does
                     // not pull the reported range in to the outermost surviving knot.
-                    target.min = if state.min.is_nonzero() {
+                    target.min = if is_nonzero(state.min) {
                         state.min
                     } else {
                         entries[0].value
                     };
-                    target.max = if state.max.is_nonzero() {
+                    target.max = if is_nonzero(state.max) {
                         state.max
                     } else {
                         entries[entries.len() - 1].value

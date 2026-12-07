@@ -44,17 +44,12 @@ pub(crate) fn ref_profiles() -> &'static RefProfiles {
 }
 
 /// L1 distance above which no reference family is considered a match.
-///
-/// Calibrated against the t-digest kernel; shared so every kernel classifies on the same
-/// scale and `analyze` results stay comparable across backends.
 const UNKNOWN_THRESHOLD: f32 = 10.8;
 
 /// Classify one empirical distribution from its quantile function.
 ///
-/// `quantile` is the only thing a kernel has to supply, which is why this lives here rather
-/// than in a kernel: the procedure is identical for any summary that can answer a rank
-/// query. Standardise the empirical profile by its own median and interquantile spread, then
-/// take the nearest reference profile in L1.
+/// Standardises the empirical profile by its own median and interquantile spread, then
+/// takes the nearest reference profile in L1.
 ///
 /// Returns [`Distribution::Unknown`] for a degenerate summary (no measurable spread) or when
 /// the best fit is still too far away.

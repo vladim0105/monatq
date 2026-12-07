@@ -8,7 +8,7 @@ use std::{
 /// Process-wide allocator instrumentation for this report binary.
 ///
 /// The counters track allocator-requested bytes rather than estimating the sizes
-/// of backend fields. Because Rayon allocations happen on worker threads, the
+/// of digest fields. Because Rayon allocations happen on worker threads, the
 /// instrument must be global rather than thread-local.
 struct TrackingAllocator;
 
@@ -86,8 +86,8 @@ fn finish_heap_measurement(baseline: usize) -> HeapMeasurement {
 }
 
 fn warm_parallel_runtime() {
-    // Initialize Rayon's global pool before opening a backend measurement region.
-    // Otherwise one-time runtime allocations would be charged to the first backend.
+    // Initialize Rayon's global pool before opening a measurement region.
+    // Otherwise one-time runtime allocations would be charged to the first digest.
     rayon::broadcast(|_| std::hint::black_box(Vec::<u8>::with_capacity(64)));
 }
 
@@ -172,7 +172,7 @@ fn measure(data: &[f32], numel: usize, quantiles: &[f32]) -> Accuracy {
         }
     }
 
-    // Measure retained backend heap by observing what its destructor actually
+    // Measure retained digest heap by observing what its destructor actually
     // releases. This excludes any process-global lazy allocation initialized in
     // the region. Remove the same residual from the recorded ingestion peak.
     let before_drop = LIVE_HEAP_BYTES.load(Ordering::Relaxed);

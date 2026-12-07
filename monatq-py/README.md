@@ -31,7 +31,7 @@ p10, p90 = digest.quantiles([0.1, 0.9])
 labels   = digest.analyze()            # e.g. ["Normal", "Uniform", ...]
 
 digest.save("checkpoint.mq")
-digest = TensorDigest.load("checkpoint.mq")   # kernel and dtype are detected
+digest = TensorDigest.load("checkpoint.mq")   # dtype is detected
 ```
 
 ### Buffering and memory
@@ -142,7 +142,6 @@ digest.shape  # [4, 2, 3]
 ```python
 blob    = digest.to_bytes()
 restored = TensorDigest.from_bytes(blob)
-restored.kernel        # "rankknot"
 restored.dtype         # "float32"
 ```
 

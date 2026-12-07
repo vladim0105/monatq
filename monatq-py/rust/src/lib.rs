@@ -187,9 +187,6 @@ impl Inner {
             Inner::I32(_) => "int32",
         }
     }
-    fn kernel(&self) -> &'static str {
-        "rankknot"
-    }
     fn update(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let numel = self.numel();
         let dtype = self.dtype();
@@ -411,11 +408,6 @@ impl PyTensorDigest {
     }
 
     #[getter]
-    fn kernel(&self) -> &str {
-        self.inner.kernel()
-    }
-
-    #[getter]
     fn shape(&self) -> Vec<usize> {
         self.inner.shape().to_vec()
     }
@@ -550,14 +542,14 @@ impl PyTensorDigest {
         Ok(pyo3::types::PyBytes::new(py, &bytes))
     }
 
-    /// Load a snapshot, detecting its kernel and element type from the bytes themselves.
+    /// Load a snapshot, detecting its element type from the bytes themselves.
     #[staticmethod]
     fn from_bytes(data: &[u8]) -> PyResult<PyTensorDigest> {
         let inner = monatq::from_bytes(data).map_err(to_py_err)?.into();
         Ok(PyTensorDigest { inner })
     }
 
-    /// Load a snapshot from `path`, detecting its kernel and element type.
+    /// Load a snapshot from `path`, detecting its element type.
     #[staticmethod]
     fn load(path: &str) -> PyResult<PyTensorDigest> {
         let inner = monatq::load(path).map_err(to_py_err)?.into();
