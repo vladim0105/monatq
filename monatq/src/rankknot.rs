@@ -176,97 +176,77 @@ impl<'a> FlushedStates<'a> {
         overflow_weight_for(self.overflow_weights(), pos)
             .unwrap_or_else(|| count_total(&self.states()[pos]))
     }
+}
 
-    fn merge_range_parallel(
-        &self,
-        base: usize,
-        len: usize,
-        index_of: &(impl Fn(usize) -> usize + Sync),
-    ) -> Result<(RankKnotState, u64)> {
-        let mut ranges = [(0_usize, 0_usize); MERGE_FANIN];
-        let mut cursor = 0;
-        for (slot, range) in ranges.iter_mut().enumerate() {
-            let slots_left = MERGE_FANIN - slot;
-            let take = (len - cursor).div_ceil(slots_left);
-            *range = (base + cursor, take);
-            cursor += take;
+/// Balanced `MERGE_FANIN`-way reduction over `(source_id, src_block)` pairs.
+fn reduce_sources(
+    sources: &[FlushedStates<'_>],
+    base: usize,
+    len: usize,
+    source_at: &impl Fn(usize) -> (usize, usize),
+    entries: &mut Vec<Entry>,
+    boundaries: &mut [usize; RANK_KNOT_K - 1],
+) -> Result<(RankKnotState, u64)> {
+    if len == 0 {
+        return Ok((RankKnotState::default(), 0));
+    }
+    if len == 1 {
+        let (src_id, idx) = source_at(base);
+        let src = &sources[src_id];
+        check_index(idx, src.states().len())?;
+        return Ok((src.states()[idx], src.observation_weight(idx)));
+    }
+    let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
+    if len <= MERGE_FANIN {
+        for (offset, slot) in parts.iter_mut().enumerate().take(len) {
+            let (src_id, idx) = source_at(base + offset);
+            let src = &sources[src_id];
+            check_index(idx, src.states().len())?;
+            *slot = (src.states()[idx], src.observation_weight(idx));
         }
-        debug_assert_eq!(cursor, len);
-
-        let parts: Vec<(RankKnotState, u64)> = ranges
-            .par_iter()
-            .map_init(
-                || (Vec::with_capacity(MERGE_ENTRY_BUDGET), [0_usize; RANK_KNOT_K - 1]),
-                |(entries, boundaries), &(chunk_base, chunk_len)| {
-                    self.merge_range(chunk_base, chunk_len, index_of, entries, boundaries)
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
-        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-        Ok(compress_support(&parts, &mut entries, &mut boundaries))
+        return Ok(compress_support(&parts[..len], entries, boundaries));
     }
 
-    fn merge_range(
-        &self,
-        base: usize,
-        len: usize,
-        index_of: &impl Fn(usize) -> usize,
-        entries: &mut Vec<Entry>,
-        boundaries: &mut [usize; RANK_KNOT_K - 1],
-    ) -> Result<(RankKnotState, u64)> {
-        let states = self.states();
-        let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
-        if len <= MERGE_FANIN {
-            for (offset, slot) in parts.iter_mut().enumerate().take(len) {
-                let index = index_of(base + offset);
-                check_index(index, states.len())?;
-                *slot = (states[index], self.observation_weight(index));
-            }
-            return Ok(compress_support(&parts[..len], entries, boundaries));
-        }
-
-        let mut cursor = 0;
-        for (slot, part) in parts.iter_mut().enumerate() {
-            let slots_left = MERGE_FANIN - slot;
-            let take = (len - cursor).div_ceil(slots_left);
-            *part = self.merge_range(base + cursor, take, index_of, entries, boundaries)?;
-            cursor += take;
-        }
-        debug_assert_eq!(cursor, len);
-        Ok(compress_support(&parts, entries, boundaries))
+    let mut cursor = 0;
+    for (slot, part) in parts.iter_mut().enumerate() {
+        let slots_left = MERGE_FANIN - slot;
+        let take = (len - cursor).div_ceil(slots_left);
+        *part = reduce_sources(sources, base + cursor, take, source_at, entries, boundaries)?;
+        cursor += take;
     }
+    debug_assert_eq!(cursor, len);
+    Ok(compress_support(&parts, entries, boundaries))
+}
 
-    fn merge_group_into(
-        &self,
-        dst: RankKnotState,
-        w_dst: u64,
-        len: usize,
-        index_of: &impl Fn(usize) -> usize,
-        entries: &mut Vec<Entry>,
-        boundaries: &mut [usize; RANK_KNOT_K - 1],
-    ) -> (RankKnotState, u64) {
-        if w_dst == 0 {
-            return self
-                .merge_range(0, len, index_of, entries, boundaries)
-                .expect("validated coarsen map");
-        }
-        if len < MERGE_FANIN {
-            let states = self.states();
-            let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
-            parts[0] = (dst, w_dst);
-            for (offset, slot) in parts[1..1 + len].iter_mut().enumerate() {
-                let idx = index_of(offset);
-                *slot = (states[idx], self.observation_weight(idx));
-            }
-            return compress_support(&parts[..1 + len], entries, boundaries);
-        }
-        let (other_state, other_w) = self
-            .merge_range(0, len, index_of, entries, boundaries)
-            .expect("validated coarsen map");
-        compress_support(&[(dst, w_dst), (other_state, other_w)], entries, boundaries)
+/// Parallel top-level fan-out of [`reduce_sources`] for a single wide scalar reduction.
+fn reduce_sources_parallel(
+    sources: &[FlushedStates<'_>],
+    len: usize,
+    source_at: &(impl Fn(usize) -> (usize, usize) + Sync),
+) -> Result<(RankKnotState, u64)> {
+    let mut ranges = [(0_usize, 0_usize); MERGE_FANIN];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let slots_left = MERGE_FANIN - slot;
+        let take = (len - cursor).div_ceil(slots_left);
+        *range = (cursor, take);
+        cursor += take;
     }
+    debug_assert_eq!(cursor, len);
+
+    let parts: Vec<(RankKnotState, u64)> = ranges
+        .par_iter()
+        .map_init(
+            || (Vec::with_capacity(MERGE_ENTRY_BUDGET), [0_usize; RANK_KNOT_K - 1]),
+            |(entries, boundaries), &(chunk_base, chunk_len)| {
+                reduce_sources(sources, chunk_base, chunk_len, source_at, entries, boundaries)
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
+    let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+    Ok(compress_support(&parts, &mut entries, &mut boundaries))
 }
 
 /// Number of accepted samples, including any still-buffered samples.
@@ -721,28 +701,95 @@ impl<T: TensorValue> TensorDigest<T> {
         }
     }
 
+    /// Unified block-level gather-reduce primitive powering `merge_cells`, `merge_channels`,
+    /// `merge_all`, `merge_axis`, `merge_axes`, `coarsen`, `slice`, `split`, and `concat`.
+    ///
+    /// Each destination block `dst_idx` gathers `group_len(dst_idx)` `(source_id, src_block)`
+    /// inputs via `source_at(dst_idx, k)`:
+    /// - `len == 0`: empty block.
+    /// - `len == 1`: exact copy (zero recompression, zero merge scratch).
+    /// - `len >= 2`: balanced `MERGE_FANIN`-way reduction.
+    fn rebuild_from_sources(
+        sources: &[FlushedStates<'_>],
+        target_layout: BlockLayout,
+        config: RankKnotConfig,
+        sample_count: u64,
+        group_len: impl Fn(usize) -> usize + Sync,
+        source_at: impl Fn(usize, usize) -> (usize, usize) + Sync,
+    ) -> Result<Self> {
+        let mut out = Self::with_layout(target_layout, config);
+        out.sample_count = sample_count;
+        if out.states.is_empty() {
+            return Ok(out);
+        }
+        if out.states.len() == 1 {
+            let len = group_len(0);
+            let (state, weight) = if len >= PARALLEL_MERGE_MIN_BLOCKS {
+                reduce_sources_parallel(sources, len, &|k| source_at(0, k))?
+            } else {
+                let mut entries = if len > 1 {
+                    Vec::with_capacity(MERGE_ENTRY_BUDGET)
+                } else {
+                    Vec::new()
+                };
+                let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+                reduce_sources(sources, 0, len, &|k| source_at(0, k), &mut entries, &mut boundaries)?
+            };
+            out.states[0] = state;
+            if weight > count_total(&state) {
+                out.overflow_weights.push((0, weight));
+            }
+            return Ok(out);
+        }
+
+        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+        out.states
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(64)
+            .try_for_each_init(
+                || (Vec::<Entry>::new(), [0_usize; RANK_KNOT_K - 1]),
+                |(entries, boundaries), (dst_idx, dst)| -> Result<()> {
+                    let len = group_len(dst_idx);
+                    if len > 1 && entries.capacity() < MERGE_ENTRY_BUDGET {
+                        entries.reserve(MERGE_ENTRY_BUDGET - entries.capacity());
+                    }
+                    let (state, weight) = reduce_sources(
+                        sources,
+                        0,
+                        len,
+                        &|k| source_at(dst_idx, k),
+                        entries,
+                        boundaries,
+                    )?;
+                    *dst = state;
+                    if weight > count_total(dst) {
+                        new_overflows.lock().unwrap().push((dst_idx, weight));
+                    }
+                    Ok(())
+                },
+            )?;
+        let updates = new_overflows.into_inner().unwrap();
+        upsert_overflow_weights(&mut out.overflow_weights, &updates);
+        Ok(out)
+    }
+
     /// Merge selected flat-indexed blocks into a single-block digest.
-    ///
-    /// Selections of at most [`MERGE_FANIN`] blocks are compressed in one pass. Wider selections
-    /// are split into that many chunks, each chunk is compressed back to [`RANK_KNOT_K`] knots,
-    /// and those summaries are compressed together. Every compression takes knot counts as
-    /// population weights, sorts that support, coalesces equal values, and runs the ingestion
-    /// compressor. Relative population weights survive for unequal-sized blocks, and extrema
-    /// are exact unions.
-    ///
-    /// Scratch is one 32 KiB buffer, reused at every node. A selection of `M` blocks keeps one
-    /// fan-in of partial summaries per level and recompresses `ceil(log_F(M))` times along the
-    /// longest path, with `F = MERGE_FANIN`.
     pub fn merge_cells(&self, indices: &[usize]) -> Result<Self> {
-        let view = self.flushed();
-        self.merge_n(&view, indices.len(), &|offset| indices[offset])
+        let sources = [self.flushed()];
+        let mut merged = Self::rebuild_from_sources(
+            &sources,
+            BlockLayout::default_for(&[1]),
+            self.config,
+            0,
+            |_| indices.len(),
+            |_, k| (0, indices[k]),
+        )?;
+        merged.sample_count = merged.observation_weight(0);
+        Ok(merged)
     }
 
     /// Merge every position of the selected leading-dimension channels into one digest.
-    ///
-    /// A "channel" is a contiguous block of `H×W` flat positions; for a 4-D tensor
-    /// `[B, C, H, W]` the channel flat index is `b * C + c`. The selected blocks go through
-    /// the same balanced compression as [`Self::merge_cells`].
     pub fn merge_channels(&self, channel_indices: &[usize]) -> Result<Self> {
         let hw = self.spatial_size();
         let mut cells = Vec::with_capacity(channel_indices.len() * hw);
@@ -768,143 +815,138 @@ impl<T: TensorValue> TensorDigest<T> {
 
     /// Merge every atomic block exactly once into a scalar digest.
     pub fn merge_all(&self) -> Self {
-        let view = self.flushed();
+        let sources = [self.flushed()];
         let count = self.layout.block_count();
-        self.merge_n(&view, count, &|offset| offset)
-            .expect("0..block_count() indices are always in bounds")
+        let mut merged = Self::rebuild_from_sources(
+            &sources,
+            BlockLayout::default_for(&[1]),
+            self.config,
+            0,
+            |_| count,
+            |_, k| (0, k),
+        )
+        .expect("0..block_count() indices are always in bounds");
+        merged.sample_count = merged.observation_weight(0);
+        merged
     }
 
-    /// Merge another digest into `self`, keeping `self`'s shape and block layout.
+    /// Merge another digest into `self` in place, keeping `self`'s shape and block layout.
     ///
     /// Both digests must have the same element count ([`Self::numel`]), and every block of
-    /// `other` must be wholly contained within a single block of `self` (identical layouts,
-    /// equivalent partitions, or any finer-into-coarser refinement such as elementwise into
-    /// blocked or `block_size(4)` into `block_size(8)`).
-    ///
-    /// Fails with [`crate::Error::IncompatibleLayout`] if element counts differ or any block
-    /// of `other` would need to be split, leaving `self` unchanged.
+    /// `other` must be wholly contained within a single block of `self`.
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         let map = other.layout.coarsen_map(&self.layout, "merge")?;
         self.flush();
-        let other_view = other.flushed();
-        self.merge_mapped(&other_view, &map);
-        self.sample_count = self.sample_count.saturating_add(other_view.sample_count());
+        let other_sources = [other.flushed()];
+        let self_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
+        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+        let dst_layout = &self.layout;
+        let scratch_cap = if matches!(map, CoarsenMap::Identity) {
+            2 * RANK_KNOT_K
+        } else {
+            MERGE_ENTRY_BUDGET
+        };
+
+        self.states
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(64)
+            .for_each_init(
+                || (Vec::with_capacity(scratch_cap), [0_usize; RANK_KNOT_K - 1]),
+                |(entries, boundaries), (pos, dst)| {
+                    let w_self = overflow_weight_for(self_overflows, pos)
+                        .unwrap_or_else(|| count_total(dst));
+                    let (other_state, other_w) = match &map {
+                        CoarsenMap::Identity => (
+                            other_sources[0].states()[pos],
+                            other_sources[0].observation_weight(pos),
+                        ),
+                        CoarsenMap::FromElementwise => {
+                            let (start, stride, len) = dst_layout.span(pos);
+                            reduce_sources(
+                                &other_sources,
+                                0,
+                                len,
+                                &|k| (0, start + k * stride),
+                                entries,
+                                boundaries,
+                            )
+                            .expect("validated coarsen map")
+                        }
+                        CoarsenMap::Grouped {
+                            offsets,
+                            src_blocks,
+                        } => {
+                            let group = &src_blocks[offsets[pos]..offsets[pos + 1]];
+                            reduce_sources(
+                                &other_sources,
+                                0,
+                                group.len(),
+                                &|k| (0, group[k]),
+                                entries,
+                                boundaries,
+                            )
+                            .expect("validated coarsen map")
+                        }
+                    };
+                    let (merged, weight) =
+                        compress_support(&[(*dst, w_self), (other_state, other_w)], entries, boundaries);
+                    *dst = merged;
+                    if weight > count_total(dst) {
+                        new_overflows.lock().unwrap().push((pos, weight));
+                    }
+                },
+            );
+
+        let updates = new_overflows.into_inner().unwrap();
+        upsert_overflow_weights(&mut self.overflow_weights, &updates);
+        self.sample_count = self
+            .sample_count
+            .saturating_add(other_sources[0].sample_count());
         Ok(())
     }
 
     /// Return a new digest with the same tensor shape and a coarser (or equivalent) block
     /// grouping by pooling blocks together.
-    ///
-    /// Fails with [`crate::Error::InvalidConfig`] if `blocks` is invalid for [`Self::shape`],
-    /// or [`crate::Error::IncompatibleLayout`] if any existing block would be split across
-    /// multiple blocks of `blocks`.
     pub fn coarsen(&self, blocks: BlockConfig) -> Result<Self> {
         let target_layout = BlockLayout::new(self.layout.input_shape(), blocks)?;
         let map = self.layout.coarsen_map(&target_layout, "coarsen")?;
-        let view = self.flushed();
-        let mut out = Self::with_layout(target_layout, self.config);
-        out.sample_count = view.sample_count();
-        if matches!(map, CoarsenMap::Identity) {
-            out.states.copy_from_slice(view.states());
-            out.overflow_weights.extend_from_slice(view.overflow_weights());
-            return Ok(out);
-        }
-        out.merge_mapped(&view, &map);
+        let sources = [self.flushed()];
+        let sample_count = sources[0].sample_count();
+        let layout_ref = &target_layout;
+        let out = match &map {
+            CoarsenMap::Identity => Self::rebuild_from_sources(
+                &sources,
+                target_layout.clone(),
+                self.config,
+                sample_count,
+                |_| 1,
+                |pos, _| (0, pos),
+            )?,
+            CoarsenMap::FromElementwise => Self::rebuild_from_sources(
+                &sources,
+                target_layout.clone(),
+                self.config,
+                sample_count,
+                |pos| layout_ref.span(pos).2,
+                |pos, k| {
+                    let (start, stride, _) = layout_ref.span(pos);
+                    (0, start + k * stride)
+                },
+            )?,
+            CoarsenMap::Grouped {
+                offsets,
+                src_blocks,
+            } => Self::rebuild_from_sources(
+                &sources,
+                target_layout.clone(),
+                self.config,
+                sample_count,
+                |pos| offsets[pos + 1] - offsets[pos],
+                |pos, k| (0, src_blocks[offsets[pos] + k]),
+            )?,
+        };
         Ok(out)
-    }
-
-    fn merge_mapped(&mut self, other: &FlushedStates<'_>, map: &CoarsenMap) {
-        let self_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
-        let other_states = other.states();
-        let other_overflows = other.overflow_weights();
-        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-
-        match map {
-            CoarsenMap::Identity => {
-                self.states
-                    .par_iter_mut()
-                    .zip(other_states.par_iter())
-                    .enumerate()
-                    .with_min_len(64)
-                    .for_each_init(
-                        || {
-                            (
-                                Vec::with_capacity(2 * RANK_KNOT_K),
-                                [0_usize; RANK_KNOT_K - 1],
-                            )
-                        },
-                        |(entries, boundaries), (pos, (dst, src))| {
-                            let w_self = overflow_weight_for(self_overflows, pos)
-                                .unwrap_or_else(|| count_total(dst));
-                            let w_other = overflow_weight_for(other_overflows, pos)
-                                .unwrap_or_else(|| count_total(src));
-                            let (merged, weight) = compress_support(
-                                &[(*dst, w_self), (*src, w_other)],
-                                entries,
-                                boundaries,
-                            );
-                            *dst = merged;
-                            if weight > count_total(dst) {
-                                new_overflows.lock().unwrap().push((pos, weight));
-                            }
-                        },
-                    );
-            }
-            CoarsenMap::FromElementwise | CoarsenMap::Grouped { .. } => {
-                let dst_layout = &self.layout;
-                self.states
-                    .par_iter_mut()
-                    .enumerate()
-                    .with_min_len(64)
-                    .for_each_init(
-                        || {
-                            (
-                                Vec::with_capacity(MERGE_ENTRY_BUDGET),
-                                [0_usize; RANK_KNOT_K - 1],
-                            )
-                        },
-                        |(entries, boundaries), (pos, dst)| {
-                            let w_self = overflow_weight_for(self_overflows, pos)
-                                .unwrap_or_else(|| count_total(dst));
-                            let (merged, weight) = match map {
-                                CoarsenMap::FromElementwise => {
-                                    let (start, stride, len) = dst_layout.span(pos);
-                                    other.merge_group_into(
-                                        *dst,
-                                        w_self,
-                                        len,
-                                        &|k| start + k * stride,
-                                        entries,
-                                        boundaries,
-                                    )
-                                }
-                                CoarsenMap::Grouped {
-                                    offsets,
-                                    src_blocks,
-                                } => {
-                                    let group = &src_blocks[offsets[pos]..offsets[pos + 1]];
-                                    other.merge_group_into(
-                                        *dst,
-                                        w_self,
-                                        group.len(),
-                                        &|k| group[k],
-                                        entries,
-                                        boundaries,
-                                    )
-                                }
-                                CoarsenMap::Identity => unreachable!(),
-                            };
-                            *dst = merged;
-                            if weight > count_total(dst) {
-                                new_overflows.lock().unwrap().push((pos, weight));
-                            }
-                        },
-                    );
-            }
-        }
-
-        let updates = new_overflows.into_inner().unwrap();
-        upsert_overflow_weights(&mut self.overflow_weights, &updates);
     }
 
     /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.
@@ -914,94 +956,41 @@ impl<T: TensorValue> TensorDigest<T> {
 
     /// Merge every block along all `axes` of `block_shape` in a single reduction pass,
     /// reducing those axes out of the resulting elementwise digest.
-    ///
-    /// Negative axes count from the end (`-1` is the last axis). Reducing every axis produces
-    /// a `[1]` scalar digest. Fails with [`crate::Error::InvalidConfig`] if any axis is out
-    /// of range or repeated.
     pub fn merge_axes(&self, axes: &[isize]) -> Result<Self> {
         let plan = crate::block::resolve_merge_axes(self.layout.shape(), axes)?;
-        let view = self.flushed();
-        let mut merged = Self::with_config(&plan.out_shape, self.config);
-        if plan.reduce_len == 0 || merged.states.is_empty() {
-            return Ok(merged);
+        let sources = [self.flushed()];
+        let src_samples = sources[0].sample_count();
+        let mut merged = Self::rebuild_from_sources(
+            &sources,
+            BlockLayout::default_for(&plan.out_shape),
+            self.config,
+            src_samples.saturating_mul(plan.reduce_len as u64),
+            |_| plan.reduce_len,
+            |out_idx, r| (0, plan.source_index(plan.base_offset(out_idx), r)),
+        )?;
+        if merged.states.len() == 1 {
+            merged.sample_count = merged.observation_weight(0);
         }
-        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-        merged
-            .states
-            .par_iter_mut()
-            .enumerate()
-            .with_min_len(64)
-            .for_each_init(
-                || {
-                    (
-                        Vec::with_capacity(MERGE_ENTRY_BUDGET),
-                        [0_usize; RANK_KNOT_K - 1],
-                    )
-                },
-                |(entries, boundaries), (out_idx, dst)| {
-                    let base = plan.base_offset(out_idx);
-                    let (state, weight) = view
-                        .merge_range(
-                            0,
-                            plan.reduce_len,
-                            &|r| plan.source_index(base, r),
-                            entries,
-                            boundaries,
-                        )
-                        .expect("resolved axis indices are in bounds");
-                    *dst = state;
-                    if weight > count_total(dst) {
-                        new_overflows.lock().unwrap().push((out_idx, weight));
-                    }
-                },
-            );
-        let updates = new_overflows.into_inner().unwrap();
-        upsert_overflow_weights(&mut merged.overflow_weights, &updates);
-        merged.sample_count = if merged.states.len() == 1 {
-            merged.observation_weight(0)
-        } else {
-            view.sample_count().saturating_mul(plan.reduce_len as u64)
-        };
         Ok(merged)
     }
 
     /// Extract an exact (zero-recompression) slice along `axis` over `range`.
-    ///
-    /// Fails with [`crate::Error::InvalidConfig`] if `axis` or `range` is out of bounds, or
-    /// [`crate::Error::IncompatibleLayout`] if `range` cuts through a pooled block.
     pub fn slice(&self, axis: isize, range: std::ops::Range<usize>) -> Result<Self> {
         let plan = self.layout.slice(axis, range)?;
-        let view = self.flushed();
-        let src_states = view.states();
-        let src_overflows = view.overflow_weights();
-        let mut out = Self::with_layout(plan.layout, self.config);
-        out.sample_count = view.sample_count();
-
-        let slab_len = plan.new_axis_blocks * plan.inner;
-        let old_outer_stride = plan.old_axis_blocks * plan.inner;
-        let start_offset = plan.block_start * plan.inner;
-        for o in 0..plan.outer {
-            let src_start = o * old_outer_stride + start_offset;
-            let dst_start = o * slab_len;
-            out.states[dst_start..dst_start + slab_len]
-                .copy_from_slice(&src_states[src_start..src_start + slab_len]);
-            if !src_overflows.is_empty() {
-                for local in 0..slab_len {
-                    if let Some(w) = overflow_weight_for(src_overflows, src_start + local) {
-                        out.overflow_weights.push((dst_start + local, w));
-                    }
-                }
-            }
-        }
-        Ok(out)
+        let sources = [self.flushed()];
+        let sample_count = sources[0].sample_count();
+        Self::rebuild_from_sources(
+            &sources,
+            plan.layout.clone(),
+            self.config,
+            sample_count,
+            |_| 1,
+            |dst_idx, _| (0, plan.source_index(dst_idx)),
+        )
     }
 
     /// Split this digest along `axis` into contiguous slices of lengths `sizes` without
     /// recompression.
-    ///
-    /// `sizes` must sum to `self.shape()[axis]`. Fails with [`crate::Error::InvalidConfig`]
-    /// if `axis` is invalid or `sizes` do not sum to the axis length, or
-    /// [`crate::Error::IncompatibleLayout`] if any cut splits a pooled block.
     pub fn split(&self, axis: isize, sizes: &[usize]) -> Result<Vec<Self>> {
         let ndim = self.layout.input_shape().len();
         let resolved = if axis < 0 {
@@ -1014,14 +1003,13 @@ impl<T: TensorValue> TensorDigest<T> {
             parameter: "split axis",
             message: "must name an existing axis",
         })?;
-        let expected = self.layout.input_shape()[resolved];
         let total: usize = sizes.iter().try_fold(0_usize, |acc, &s| acc.checked_add(s)).ok_or(
             crate::Error::InvalidConfig {
                 parameter: "split sizes",
                 message: "sum of split sizes overflows usize",
             },
         )?;
-        if total != expected {
+        if total != self.layout.input_shape()[resolved] {
             return Err(crate::Error::InvalidConfig {
                 parameter: "split sizes",
                 message: "split sizes must sum to the axis length",
@@ -1037,74 +1025,19 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Concatenate digests along `axis` without recompression.
-    ///
-    /// All digests must share the same rank, matching non-concatenated dimensions, and
-    /// compatible block configurations.
     pub fn concat(digests: &[&Self], axis: isize) -> Result<Self> {
         let layouts: Vec<&BlockLayout> = digests.iter().map(|d| &d.layout).collect();
         let plan = BlockLayout::concat(&layouts, axis)?;
-        let views: Vec<FlushedStates<'_>> = digests.iter().map(|d| d.flushed()).collect();
-        let mut out = Self::with_layout(plan.layout, digests[0].config);
-        out.sample_count = views.iter().map(FlushedStates::sample_count).max().unwrap_or(0);
-
-        let dst_outer_stride = plan.total_axis_blocks * plan.inner;
-        let ndim = digests[0].layout.input_shape().len();
-        let resolved = if axis < 0 {
-            ndim - axis.unsigned_abs()
-        } else {
-            axis as usize
-        };
-
-        let mut block_offset = 0;
-        for (digest, view) in digests.iter().zip(&views) {
-            let src_axis_blocks = digest.layout.shape()[resolved];
-            let slab_len = src_axis_blocks * plan.inner;
-            let src_states = view.states();
-            let src_overflows = view.overflow_weights();
-            for o in 0..plan.outer {
-                let src_start = o * slab_len;
-                let dst_start = o * dst_outer_stride + block_offset * plan.inner;
-                out.states[dst_start..dst_start + slab_len]
-                    .copy_from_slice(&src_states[src_start..src_start + slab_len]);
-                if !src_overflows.is_empty() {
-                    for local in 0..slab_len {
-                        if let Some(w) = overflow_weight_for(src_overflows, src_start + local) {
-                            out.overflow_weights.push((dst_start + local, w));
-                        }
-                    }
-                }
-            }
-            block_offset += src_axis_blocks;
-        }
-        if !out.overflow_weights.is_empty() {
-            out.overflow_weights.sort_unstable_by_key(|&(pos, _)| pos);
-        }
-        Ok(out)
-    }
-
-    fn merge_n(
-        &self,
-        view: &FlushedStates<'_>,
-        len: usize,
-        index_of: &(impl Fn(usize) -> usize + Sync),
-    ) -> Result<Self> {
-        let mut merged = Self::with_config(&[1], self.config);
-        if len == 0 {
-            return Ok(merged);
-        }
-        let (state, weight) = if len >= PARALLEL_MERGE_MIN_BLOCKS {
-            view.merge_range_parallel(0, len, index_of)?
-        } else {
-            let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
-            let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-            view.merge_range(0, len, index_of, &mut entries, &mut boundaries)?
-        };
-        merged.states[0] = state;
-        if weight > count_total(&state) {
-            merged.overflow_weights.push((0, weight));
-        }
-        merged.sample_count = weight;
-        Ok(merged)
+        let sources: Vec<FlushedStates<'_>> = digests.iter().map(|d| d.flushed()).collect();
+        let sample_count = sources.iter().map(FlushedStates::sample_count).max().unwrap_or(0);
+        Self::rebuild_from_sources(
+            &sources,
+            plan.layout.clone(),
+            digests[0].config,
+            sample_count,
+            |_| 1,
+            |dst_idx, _| plan.source_at(dst_idx),
+        )
     }
 
     /// Return a copy with knots sitting at zero removed.

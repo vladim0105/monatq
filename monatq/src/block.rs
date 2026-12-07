@@ -483,11 +483,9 @@ impl BlockLayout {
         let mut new_shape = self.input_shape.clone();
         new_shape[resolved] = new_dim;
         let layout = Self::new(&new_shape, new_config)?;
-        let outer: usize = self.shape[..resolved].iter().product();
         let inner: usize = self.shape[resolved + 1..].iter().product();
         Ok(SlicePlan {
             layout,
-            outer,
             old_axis_blocks: self.shape[resolved],
             new_axis_blocks: block_end - block_start,
             block_start,
@@ -604,13 +602,19 @@ impl BlockLayout {
         };
 
         let layout = Self::new(&new_shape, new_config)?;
-        let outer: usize = first.shape[..resolved].iter().product();
         let inner: usize = first.shape[resolved + 1..].iter().product();
+        let mut block_offsets = Vec::with_capacity(layouts.len() + 1);
+        block_offsets.push(0);
+        let mut acc = 0;
+        for &l in layouts {
+            acc += l.shape[resolved];
+            block_offsets.push(acc);
+        }
         Ok(ConcatPlan {
             layout,
-            outer,
             total_axis_blocks,
             inner,
+            block_offsets,
         })
     }
 
@@ -746,18 +750,43 @@ pub(crate) fn permute_rows<T: Copy>(buffer: &mut [T], rows: usize, order: &[usiz
 
 pub(crate) struct SlicePlan {
     pub layout: BlockLayout,
-    pub outer: usize,
     pub old_axis_blocks: usize,
     pub new_axis_blocks: usize,
     pub block_start: usize,
     pub inner: usize,
 }
 
+impl SlicePlan {
+    #[inline]
+    pub(crate) fn source_index(&self, dst_idx: usize) -> usize {
+        let slab = self.new_axis_blocks * self.inner;
+        let o = dst_idx / slab;
+        let rem = dst_idx % slab;
+        o * (self.old_axis_blocks * self.inner) + self.block_start * self.inner + rem
+    }
+}
+
 pub(crate) struct ConcatPlan {
     pub layout: BlockLayout,
-    pub outer: usize,
     pub total_axis_blocks: usize,
     pub inner: usize,
+    block_offsets: Vec<usize>,
+}
+
+impl ConcatPlan {
+    #[inline]
+    pub(crate) fn source_at(&self, dst_idx: usize) -> (usize, usize) {
+        let dst_slab = self.total_axis_blocks * self.inner;
+        let o = dst_idx / dst_slab;
+        let rem = dst_idx % dst_slab;
+        let axis_block = rem / self.inner;
+        let inner_pos = rem % self.inner;
+        let src_id = self.block_offsets.partition_point(|&off| off <= axis_block) - 1;
+        let local_axis_block = axis_block - self.block_offsets[src_id];
+        let src_axis_blocks = self.block_offsets[src_id + 1] - self.block_offsets[src_id];
+        let src_block = (o * src_axis_blocks + local_axis_block) * self.inner + inner_pos;
+        (src_id, src_block)
+    }
 }
 
 pub(crate) struct MergeAxesPlan {
