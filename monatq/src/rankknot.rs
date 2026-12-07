@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use crate::{
     BlockConfig, Result, TensorValue,
-    block::BlockLayout,
+    block::{BlockLayout, CoarsenMap},
     error::{check_index, check_sample_len},
 };
 
@@ -564,50 +564,166 @@ impl<T: TensorValue> TensorDigest<T> {
             .expect("0..block_count() indices are always in bounds")
     }
 
-    /// Merge another digest with identical shape and block layout into `self` block-by-block.
+    /// Merge another digest into `self`, keeping `self`'s shape and block layout.
+    ///
+    /// Both digests must have the same element count ([`Self::numel`]), and every block of
+    /// `other` must be wholly contained within a single block of `self` (identical layouts,
+    /// equivalent partitions, or any finer-into-coarser refinement such as elementwise into
+    /// blocked or `block_size(4)` into `block_size(8)`).
+    ///
+    /// Both digests are flushed first. Fails with [`crate::Error::IncompatibleLayout`] if
+    /// element counts differ or any block of `other` would need to be split, leaving `self`
+    /// unchanged.
     pub fn merge(&mut self, other: &mut Self) -> Result<()> {
-        if self.layout != other.layout {
-            return Err(crate::Error::IncompatibleLayout {
-                operation: "merge",
-                reason: "digests must have the same shape and block layout",
-            });
-        }
+        let map = other.layout.coarsen_map(&self.layout, "merge")?;
         self.flush();
         other.flush();
+        self.merge_mapped(other, &map);
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        Ok(())
+    }
+
+    /// Return a new digest with the same tensor shape and a coarser (or equivalent) block
+    /// grouping by pooling blocks together.
+    ///
+    /// Fails with [`crate::Error::InvalidConfig`] if `blocks` is invalid for [`Self::shape`],
+    /// or [`crate::Error::IncompatibleLayout`] if any existing block would be split across
+    /// multiple blocks of `blocks`.
+    pub fn coarsen(&mut self, blocks: BlockConfig) -> Result<Self> {
+        let target_layout = BlockLayout::new(self.layout.input_shape(), blocks)?;
+        let map = self.layout.coarsen_map(&target_layout, "coarsen")?;
+        self.flush();
+        let mut out = Self::with_layout(target_layout, self.config);
+        out.sample_count = self.sample_count;
+        if matches!(map, CoarsenMap::Identity) {
+            out.states.copy_from_slice(&self.states);
+            out.overflow_weights.clone_from(&self.overflow_weights);
+            return Ok(out);
+        }
+        out.merge_mapped(self, &map);
+        Ok(out)
+    }
+
+    fn merge_mapped(&mut self, other: &Self, map: &CoarsenMap) {
         let self_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
         let other_overflows: &[(usize, u64)] = other.overflow_weights.as_slice();
         let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
-        self.states
-            .par_iter_mut()
-            .zip(other.states.par_iter())
-            .enumerate()
-            .with_min_len(64)
-            .for_each_init(
-                || {
-                    (
-                        Vec::with_capacity(2 * RANK_KNOT_K),
-                        [0_usize; RANK_KNOT_K - 1],
-                    )
-                },
-                |(entries, boundaries), (pos, (dst, src))| {
-                    let w_self =
-                        overflow_weight_for(self_overflows, pos).unwrap_or_else(|| count_total(dst));
-                    let w_other = overflow_weight_for(other_overflows, pos)
-                        .unwrap_or_else(|| count_total(src));
-                    let (merged, weight) =
-                        compress_support(&[(*dst, w_self), (*src, w_other)], entries, boundaries);
-                    *dst = merged;
-                    if weight > count_total(dst) {
-                        new_overflows.lock().unwrap().push((pos, weight));
-                    }
-                },
-            );
+        match map {
+            CoarsenMap::Identity => {
+                self.states
+                    .par_iter_mut()
+                    .zip(other.states.par_iter())
+                    .enumerate()
+                    .with_min_len(64)
+                    .for_each_init(
+                        || {
+                            (
+                                Vec::with_capacity(2 * RANK_KNOT_K),
+                                [0_usize; RANK_KNOT_K - 1],
+                            )
+                        },
+                        |(entries, boundaries), (pos, (dst, src))| {
+                            let w_self = overflow_weight_for(self_overflows, pos)
+                                .unwrap_or_else(|| count_total(dst));
+                            let w_other = overflow_weight_for(other_overflows, pos)
+                                .unwrap_or_else(|| count_total(src));
+                            let (merged, weight) = compress_support(
+                                &[(*dst, w_self), (*src, w_other)],
+                                entries,
+                                boundaries,
+                            );
+                            *dst = merged;
+                            if weight > count_total(dst) {
+                                new_overflows.lock().unwrap().push((pos, weight));
+                            }
+                        },
+                    );
+            }
+            CoarsenMap::FromElementwise | CoarsenMap::Grouped { .. } => {
+                let dst_layout = &self.layout;
+                self.states
+                    .par_iter_mut()
+                    .enumerate()
+                    .with_min_len(64)
+                    .for_each_init(
+                        || {
+                            (
+                                Vec::with_capacity(MERGE_ENTRY_BUDGET),
+                                [0_usize; RANK_KNOT_K - 1],
+                            )
+                        },
+                        |(entries, boundaries), (pos, dst)| {
+                            let w_self = overflow_weight_for(self_overflows, pos)
+                                .unwrap_or_else(|| count_total(dst));
+                            let (merged, weight) = match map {
+                                CoarsenMap::FromElementwise => {
+                                    let (start, stride, len) = dst_layout.span(pos);
+                                    other.merge_group_into(
+                                        *dst,
+                                        w_self,
+                                        len,
+                                        &|k| start + k * stride,
+                                        entries,
+                                        boundaries,
+                                    )
+                                }
+                                CoarsenMap::Grouped {
+                                    offsets,
+                                    src_blocks,
+                                } => {
+                                    let group = &src_blocks[offsets[pos]..offsets[pos + 1]];
+                                    other.merge_group_into(
+                                        *dst,
+                                        w_self,
+                                        group.len(),
+                                        &|k| group[k],
+                                        entries,
+                                        boundaries,
+                                    )
+                                }
+                                CoarsenMap::Identity => unreachable!(),
+                            };
+                            *dst = merged;
+                            if weight > count_total(dst) {
+                                new_overflows.lock().unwrap().push((pos, weight));
+                            }
+                        },
+                    );
+            }
+        }
 
         let updates = new_overflows.into_inner().unwrap();
         upsert_overflow_weights(&mut self.overflow_weights, &updates);
-        self.sample_count = self.sample_count.saturating_add(other.sample_count);
-        Ok(())
+    }
+
+    fn merge_group_into(
+        &self,
+        dst: RankKnotState,
+        w_dst: u64,
+        len: usize,
+        index_of: &impl Fn(usize) -> usize,
+        entries: &mut Vec<Entry>,
+        boundaries: &mut [usize; RANK_KNOT_K - 1],
+    ) -> (RankKnotState, u64) {
+        if w_dst == 0 {
+            return self
+                .merge_range(0, len, index_of, entries, boundaries)
+                .expect("validated coarsen map");
+        }
+        if len < MERGE_FANIN {
+            let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
+            parts[0] = (dst, w_dst);
+            for (offset, slot) in parts[1..1 + len].iter_mut().enumerate() {
+                let idx = index_of(offset);
+                *slot = (self.states[idx], self.observation_weight(idx));
+            }
+            return compress_support(&parts[..1 + len], entries, boundaries);
+        }
+        let (other_state, other_w) = self
+            .merge_range(0, len, index_of, entries, boundaries)
+            .expect("validated coarsen map");
+        compress_support(&[(dst, w_dst), (other_state, other_w)], entries, boundaries)
     }
 
     /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.

@@ -208,6 +208,20 @@ impl Inner {
     fn analyze(&mut self) -> Vec<monatq::Distribution> {
         dispatch!(self, d => d.analyze())
     }
+    fn merge(&mut self, other: &mut Self) -> PyResult<()> {
+        match (self, other) {
+            (Inner::F32(a), Inner::F32(b)) => a.merge(b).map_err(to_py_err),
+            (Inner::I32(a), Inner::I32(b)) => a.merge(b).map_err(to_py_err),
+            (a, b) => Err(PyValueError::new_err(format!(
+                "cannot merge {} digest into {} digest",
+                b.dtype(),
+                a.dtype()
+            ))),
+        }
+    }
+    fn coarsen(&mut self, blocks: monatq::BlockConfig) -> monatq::Result<Self> {
+        Ok(dispatch_rewrap!(self, d => d.coarsen(blocks)?))
+    }
     fn merge_cells(&mut self, indices: &[usize]) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.merge_cells(indices)?))
     }
@@ -498,6 +512,25 @@ impl PyTensorDigest {
             .iter()
             .map(|d| d.to_string())
             .collect()
+    }
+
+    /// Merge another digest of the same dtype and element count into `self`.
+    ///
+    /// Every block of `other` must be wholly contained within a single block of `self`
+    /// (identical layouts, equivalent partitions, or finer-into-coarser refinements).
+    fn merge(&mut self, mut other: PyRefMut<'_, PyTensorDigest>) -> PyResult<()> {
+        self.inner.merge(&mut other.inner)
+    }
+
+    /// Return a new digest with the same tensor shape and a coarser (or equivalent) block
+    /// grouping by pooling blocks together.
+    fn coarsen(&mut self, blocks: PyRef<'_, PyBlockConfig>) -> PyResult<PyTensorDigest> {
+        Ok(PyTensorDigest {
+            inner: self
+                .inner
+                .coarsen((*blocks).into_rust())
+                .map_err(to_py_err)?,
+        })
     }
 
     fn merge_cells(&mut self, indices: Vec<usize>) -> PyResult<PyTensorDigest> {

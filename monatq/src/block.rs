@@ -377,6 +377,63 @@ impl BlockLayout {
         Ok((!identity).then_some(new_to_old))
     }
 
+    /// Map each block of `self` into the single block of `target` that contains all of its
+    /// elements, or fail with [`Error::IncompatibleLayout`] if element counts differ or any
+    /// source block would be split across multiple target blocks.
+    pub(crate) fn coarsen_map(
+        &self,
+        target: &Self,
+        operation: &'static str,
+    ) -> Result<CoarsenMap> {
+        if self.input_numel != target.input_numel {
+            return Err(incompatible(operation, "element count must be unchanged"));
+        }
+        if self == target
+            || (self.each_element_is_a_block() && target.each_element_is_a_block())
+            || (self.block_count == target.block_count && self.spans_equal(target))
+        {
+            return Ok(CoarsenMap::Identity);
+        }
+        if self.each_element_is_a_block() {
+            return Ok(CoarsenMap::FromElementwise);
+        }
+        if self.block_count < target.block_count {
+            return Err(incompatible(operation, "it would split a pooled block"));
+        }
+
+        let mut dst_of_src = vec![0_usize; self.block_count];
+        let mut counts = vec![0_usize; target.block_count];
+        for (src_block, dst_slot) in dst_of_src.iter_mut().enumerate() {
+            let (start, stride, len) = self.span(src_block);
+            let dst_block = target.block_index(start);
+            for step in 1..len {
+                if target.block_index(start + step * stride) != dst_block {
+                    return Err(incompatible(operation, "it would split a pooled block"));
+                }
+            }
+            *dst_slot = dst_block;
+            counts[dst_block] += 1;
+        }
+
+        let mut offsets = Vec::with_capacity(target.block_count + 1);
+        offsets.push(0);
+        let mut total = 0;
+        for &count in &counts {
+            total += count;
+            offsets.push(total);
+        }
+        let mut src_blocks = vec![0_usize; self.block_count];
+        let mut cursor = offsets[..target.block_count].to_vec();
+        for (src_block, dst_block) in dst_of_src.into_iter().enumerate() {
+            src_blocks[cursor[dst_block]] = src_block;
+            cursor[dst_block] += 1;
+        }
+        Ok(CoarsenMap::Grouped {
+            offsets,
+            src_blocks,
+        })
+    }
+
     /// Compact block index that owns flat input position `flat`.
     fn block_index(&self, flat: usize) -> usize {
         debug_assert!(self.inner > 0 && self.axis_len > 0);
@@ -404,6 +461,22 @@ impl BlockLayout {
             }
         }
     }
+}
+
+/// How a finer (or equivalent) source [`BlockLayout`] maps into a coarser destination layout.
+#[derive(Debug)]
+pub(crate) enum CoarsenMap {
+    /// Every destination block `i` corresponds 1-to-1 to source block `i`.
+    Identity,
+    /// Source is elementwise (block `flat == flat`), so destination block `i`'s source blocks
+    /// are directly enumerated by `dst_layout.span(i)`.
+    FromElementwise,
+    /// General CSR grouping: destination block `i` owns
+    /// `&src_blocks[offsets[i]..offsets[i + 1]]`.
+    Grouped {
+        offsets: Vec<usize>,
+        src_blocks: Vec<usize>,
+    },
 }
 
 /// A checked replacement for a digest's [`BlockLayout`].

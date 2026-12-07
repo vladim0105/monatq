@@ -327,3 +327,31 @@ class TestPermute:
                 digest.permute(axes)
         assert digest.shape == [8, 2]
         assert digest.quantile(1.0) == pytest.approx([3.0, 11.0, 7.0, 15.0])
+
+
+class TestMergeAndCoarsen:
+    def test_merge_accepts_finer_layout_and_rejects_coarser(self):
+        coarse = TensorDigest([2, 8], block_size=4)
+        fine = TensorDigest([2, 8])
+        row = np.arange(16, dtype=np.float32).reshape(2, 8)
+        coarse.update(row)
+        fine.update(row + 100)
+        coarse.merge(fine)
+        assert coarse.block_shape == [2, 2]
+        assert coarse.quantile(0.0) == pytest.approx([0.0, 4.0, 8.0, 12.0])
+        assert coarse.quantile(1.0) == pytest.approx([103.0, 107.0, 111.0, 115.0])
+
+        with pytest.raises(ValueError, match="split"):
+            fine.merge(coarse)
+
+    def test_coarsen_pools_blocks(self):
+        elem = TensorDigest([2, 8])
+        elem.update(np.arange(16, dtype=np.float32).reshape(2, 8))
+        pooled = elem.coarsen(BlockConfig(block_size=4))
+        assert pooled.shape == [2, 8]
+        assert pooled.block_shape == [2, 2]
+        assert pooled.quantile(0.0) == pytest.approx([0.0, 4.0, 8.0, 12.0])
+        assert pooled.quantile(1.0) == pytest.approx([3.0, 7.0, 11.0, 15.0])
+
+        with pytest.raises(ValueError, match="split"):
+            pooled.coarsen(BlockConfig(block_size=2))

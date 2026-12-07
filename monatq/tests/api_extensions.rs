@@ -16,15 +16,147 @@ fn merge_combines_digests() {
     assert!((q50[3] + 1.0).abs() < 0.03, "pos 3 median {}", q50[3]);
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
-    let mut wrong_shape = TensorDigest::<f32>::new(&[4]);
-    let err = a.merge(&mut wrong_shape).unwrap_err();
+    let mut wrong_numel = TensorDigest::<f32>::new(&[5]);
+    let err = a.merge(&mut wrong_numel).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
-    let mut wrong_blocks =
+    let mut coarser =
         TensorDigest::<f32>::with_blocks(&[2, 2], BlockConfig::block_size(2, 1)).unwrap();
-    let err = a.merge(&mut wrong_blocks).unwrap_err();
+    let err = a.merge(&mut coarser).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
+}
+
+#[test]
+fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
+    // 1. Elementwise merged into blocked (non-last axis and last axis).
+    let mut coarse =
+        TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::block_size(4, -1)).unwrap();
+    let mut fine = TensorDigest::<f32>::new(&[2, 8]);
+    let mut expected =
+        TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::block_size(4, -1)).unwrap();
+
+    for step in 0..200 {
+        let a_row: Vec<f32> = (0..16).map(|i| (step * 16 + i) as f32).collect();
+        let b_row: Vec<f32> = (0..16).map(|i| -(step * 16 + i) as f32).collect();
+        coarse.update(&a_row).unwrap();
+        fine.update(&b_row).unwrap();
+        expected.update(&a_row).unwrap();
+        expected.update(&b_row).unwrap();
+    }
+
+    coarse.merge(&mut fine).unwrap();
+    assert_eq!(coarse.shape(), &[2, 8]);
+    assert_eq!(coarse.block_shape(), &[2, 2]);
+    assert_eq!(coarse.sample_count(), 400);
+    assert_eq!(coarse.total_weight(0).unwrap(), 400 * 4);
+    assert_eq!(coarse.min(), expected.min());
+    assert_eq!(coarse.max(), expected.max());
+    for (got, want) in coarse.quantile(0.5).iter().zip(expected.quantile(0.5)) {
+        assert!((got - want).abs() < 40.0, "got={got}, want={want}");
+    }
+
+    // 2. Finer blocked (size 4 with remainder 2) into coarser blocked (size 8 with remainder 2).
+    let mut dst_rem =
+        TensorDigest::<f32>::with_blocks(&[2, 10], BlockConfig::block_size(8, -1)).unwrap();
+    let mut src_rem =
+        TensorDigest::<f32>::with_blocks(&[2, 10], BlockConfig::block_size(4, -1)).unwrap();
+    for step in 0..50 {
+        let row: Vec<f32> = (0..20).map(|i| (step * 20 + i) as f32).collect();
+        dst_rem.update(&row).unwrap();
+        src_rem.update(&row).unwrap();
+    }
+    dst_rem.merge(&mut src_rem).unwrap();
+    assert_eq!(dst_rem.total_weight(0).unwrap(), 100 * 8);
+    assert_eq!(dst_rem.total_weight(1).unwrap(), 100 * 2);
+
+    // 3. Equivalent partition (Size(4) vs Count(2) on [2, 8]).
+    let mut by_size =
+        TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::block_size(4, -1)).unwrap();
+    let mut by_count =
+        TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::blocks_per_axis(2, -1)).unwrap();
+    by_size.update(&[1.0; 16]).unwrap();
+    by_count.update(&[3.0; 16]).unwrap();
+    by_size.merge(&mut by_count).unwrap();
+    assert_eq!(by_size.total_weight(0).unwrap(), 8);
+    assert_eq!(by_size.quantile(0.0), vec![1.0; 4]);
+    assert_eq!(by_size.quantile(1.0), vec![3.0; 4]);
+
+    // 4. Wide fan-in (> MERGE_FANIN = 64): elementwise [2, 128] into blocks_per_axis(1, -1).
+    let mut wide_dst =
+        TensorDigest::<f32>::with_blocks(&[2, 128], BlockConfig::blocks_per_axis(1, -1)).unwrap();
+    let mut wide_src = TensorDigest::<f32>::new(&[2, 128]);
+    let row: Vec<f32> = (0..256).map(|i| i as f32).collect();
+    wide_dst.update(&row).unwrap();
+    wide_src.update(&row).unwrap();
+    wide_dst.merge(&mut wide_src).unwrap();
+    assert_eq!(wide_dst.total_weight(0).unwrap(), 256);
+    assert_eq!(wide_dst.min(), vec![0.0, 128.0]);
+    assert_eq!(wide_dst.max(), vec![127.0, 255.0]);
+
+    // 5. Rejections: misaligned sizes and crossing axes.
+    let mut size6 =
+        TensorDigest::<f32>::with_blocks(&[2, 10], BlockConfig::block_size(6, -1)).unwrap();
+    assert!(size6.merge(&mut src_rem).unwrap_err().is_incompatible_layout());
+
+    let mut axis0 =
+        TensorDigest::<f32>::with_blocks(&[4, 4], BlockConfig::block_size(2, 0)).unwrap();
+    let mut axis1 =
+        TensorDigest::<f32>::with_blocks(&[4, 4], BlockConfig::block_size(2, 1)).unwrap();
+    assert!(axis0.merge(&mut axis1).unwrap_err().is_incompatible_layout());
+}
+
+#[test]
+fn coarsen_pools_blocks_to_coarser_layout() {
+    let mut elem = TensorDigest::<f32>::new(&[2, 8]);
+    let mut direct =
+        TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::block_size(4, -1)).unwrap();
+    for step in 0..100 {
+        let row: Vec<f32> = (0..16).map(|i| (step * 16 + i) as f32).collect();
+        elem.update(&row).unwrap();
+        direct.update(&row).unwrap();
+    }
+
+    let mut coarsened = elem.coarsen(BlockConfig::block_size(4, -1)).unwrap();
+    assert_eq!(coarsened.shape(), &[2, 8]);
+    assert_eq!(coarsened.block_shape(), &[2, 2]);
+    assert_eq!(coarsened.sample_count(), 100);
+    assert_eq!(coarsened.total_weight(0).unwrap(), 400);
+    assert_eq!(coarsened.min(), direct.min());
+    assert_eq!(coarsened.max(), direct.max());
+    for (got, want) in coarsened.quantile(0.5).iter().zip(direct.quantile(0.5)) {
+        assert!((got - want).abs() < 25.0, "got={got}, want={want}");
+    }
+
+    // Coarsen again from size 4 to full-axis block (count 1).
+    let mut pooled = coarsened.coarsen(BlockConfig::blocks_per_axis(1, -1)).unwrap();
+    assert_eq!(pooled.block_shape(), &[2, 1]);
+    assert_eq!(pooled.total_weight(0).unwrap(), 800);
+    assert_eq!(pooled.min(), vec![0.0, 8.0]);
+    assert_eq!(pooled.max(), vec![99.0 * 16.0 + 7.0, 99.0 * 16.0 + 15.0]);
+
+    // Equivalent partition (Identity fast path).
+    let mut equiv = coarsened.coarsen(BlockConfig::blocks_per_axis(2, -1)).unwrap();
+    assert_eq!(equiv.block_shape(), &[2, 2]);
+    assert_eq!(equiv.quantile(0.5), coarsened.quantile(0.5));
+
+    // Reject splitting or crossing axes.
+    assert!(
+        coarsened
+            .coarsen(BlockConfig::block_size(2, -1))
+            .unwrap_err()
+            .is_incompatible_layout()
+    );
+    assert!(
+        coarsened
+            .coarsen(BlockConfig::block_size(2, 0))
+            .unwrap_err()
+            .is_incompatible_layout()
+    );
+    assert!(matches!(
+        coarsened.coarsen(BlockConfig::block_size(2, 5)),
+        Err(monatq::Error::InvalidConfig { .. })
+    ));
 }
 
 #[test]
