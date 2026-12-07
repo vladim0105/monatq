@@ -1,6 +1,4 @@
 mod block;
-#[doc(hidden)]
-pub mod dev_support;
 pub mod distribution;
 mod error;
 mod kernels;

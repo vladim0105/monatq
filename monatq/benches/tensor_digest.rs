@@ -1,5 +1,5 @@
 use divan::{black_box, counter::ItemsCount};
-use monatq::dev_support::{BACKENDS, Backend};
+use monatq::TensorDigest;
 use statrs::distribution::{ContinuousCDF, Normal, Uniform};
 
 fn main() {
@@ -35,7 +35,6 @@ const LARGE_SAMPLES: usize = 200;
 
 fn bench_update(
     bencher: divan::Bencher,
-    backend: Backend,
     shape: &'static [usize],
     samples: usize,
     make_data: fn(usize) -> Vec<f32>,
@@ -43,7 +42,7 @@ fn bench_update(
     let numel = shape.iter().product::<usize>();
     bencher
         .counter(ItemsCount::new(numel * samples))
-        .with_inputs(|| (make_data(numel * samples), backend.create(shape)))
+        .with_inputs(|| (make_data(numel * samples), TensorDigest::<f32>::new(shape)))
         .bench_values(|(data, mut digest)| {
             for sample in data.chunks_exact(numel) {
                 digest.update(sample).unwrap();
@@ -53,28 +52,28 @@ fn bench_update(
         });
 }
 
-#[divan::bench(args = BACKENDS, sample_count = 10)]
-fn update_64x64_1k_normal(bencher: divan::Bencher, backend: Backend) {
-    bench_update(bencher, backend, &[64, 64], SMALL_SAMPLES, normal_data);
+#[divan::bench(sample_count = 10)]
+fn update_64x64_1k_normal(bencher: divan::Bencher) {
+    bench_update(bencher, &[64, 64], SMALL_SAMPLES, normal_data);
 }
 
-#[divan::bench(args = BACKENDS, sample_count = 10)]
-fn update_64x64_1k_uniform(bencher: divan::Bencher, backend: Backend) {
-    bench_update(bencher, backend, &[64, 64], SMALL_SAMPLES, uniform_data);
+#[divan::bench(sample_count = 10)]
+fn update_64x64_1k_uniform(bencher: divan::Bencher) {
+    bench_update(bencher, &[64, 64], SMALL_SAMPLES, uniform_data);
 }
 
-#[divan::bench(args = BACKENDS, sample_count = 5)]
-fn update_256x256_200_uniform(bencher: divan::Bencher, backend: Backend) {
-    bench_update(bencher, backend, &[256, 256], LARGE_SAMPLES, uniform_data);
+#[divan::bench(sample_count = 5)]
+fn update_256x256_200_uniform(bencher: divan::Bencher) {
+    bench_update(bencher, &[256, 256], LARGE_SAMPLES, uniform_data);
 }
 
-#[divan::bench(args = BACKENDS, sample_count = 20)]
-fn query_64x64_p99(bencher: divan::Bencher, backend: Backend) {
+#[divan::bench(sample_count = 20)]
+fn query_64x64_p99(bencher: divan::Bencher) {
     bencher
         .counter(ItemsCount::new(SMALL_NUMEL))
         .with_inputs(|| {
             let data = uniform_data(SMALL_NUMEL * SMALL_SAMPLES);
-            let mut digest = backend.create(&[64, 64]);
+            let mut digest = TensorDigest::<f32>::new(&[64, 64]);
             for sample in data.chunks_exact(SMALL_NUMEL) {
                 digest.update(sample).unwrap();
             }

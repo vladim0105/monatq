@@ -1,4 +1,4 @@
-use monatq::dev_support::{BACKENDS, Backend};
+use monatq::TensorDigest;
 use statrs::distribution::{ContinuousCDF, LogNormal, Normal, Uniform};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -91,19 +91,17 @@ fn warm_parallel_runtime() {
     rayon::broadcast(|_| std::hint::black_box(Vec::<u8>::with_capacity(64)));
 }
 
-fn warm_backend_paths() {
-    // Exercise each backend once so global lazy initialization is not mistaken for
+fn warm_digest_paths() {
+    // Exercise the digest once so global lazy initialization is not mistaken for
     // memory owned by the first measured digest.
-    for &backend in BACKENDS {
-        let mut digest = backend.create(&[1]);
-        for index in 0..512 {
-            digest
-                .update(&[(index as f32 * 0.125).sin()])
-                .expect("warmup update");
-        }
-        digest.flush();
-        std::hint::black_box(digest.quantile(0.5));
+    let mut digest = TensorDigest::<f32>::new(&[1]);
+    for index in 0..512 {
+        digest
+            .update(&[(index as f32 * 0.125).sin()])
+            .expect("warmup update");
     }
+    digest.flush();
+    std::hint::black_box(digest.quantile(0.5));
 }
 
 #[derive(Debug)]
@@ -135,7 +133,7 @@ fn rank_interval_error(sorted: &[f32], estimate: f32, q: f32) -> f64 {
     }
 }
 
-fn measure(backend: Backend, data: &[f32], numel: usize, quantiles: &[f32]) -> Accuracy {
+fn measure(data: &[f32], numel: usize, quantiles: &[f32]) -> Accuracy {
     let mut truth = (0..numel)
         .map(|_| Vec::with_capacity(data.len() / numel))
         .collect::<Vec<_>>();
@@ -150,9 +148,9 @@ fn measure(backend: Backend, data: &[f32], numel: usize, quantiles: &[f32]) -> A
 
     // Inputs and exact truth are fully allocated before this region. Query outputs
     // are allocated after it. The measurement therefore covers only construction,
-    // update, flush, retained backend heap, and transient ingestion workspace.
+    // update, flush, retained digest heap, and transient ingestion workspace.
     let baseline = begin_heap_measurement();
-    let mut digest = backend.create(&[numel]);
+    let mut digest = TensorDigest::<f32>::new(&[numel]);
     for sample in data.chunks_exact(numel) {
         digest.update(sample).expect("update failed");
     }
@@ -194,169 +192,56 @@ fn measure(backend: Backend, data: &[f32], numel: usize, quantiles: &[f32]) -> A
 
 fn print_table_header(title: &str) {
     println!("\n{title}");
-    println!("{}", "─".repeat(124));
+    println!("{}", "─".repeat(106));
     println!(
-        "{:<28}  {:<16}  {:>15}  {:>27}  {:>12}  {:>12}",
-        "Workload", "Backend", "Mean rank err", "Max rank err (worst q)", "Live heap", "Peak heap"
+        "{:<28}  {:>15}  {:>27}  {:>12}  {:>12}",
+        "Workload", "Mean rank err", "Max rank err (worst q)", "Live heap", "Peak heap"
     );
-    println!("{}", "─".repeat(124));
+    println!("{}", "─".repeat(106));
 }
 
 fn print_merge_table_header(title: &str) {
     println!("\n{title}");
-    println!("{}", "─".repeat(124));
+    println!("{}", "─".repeat(106));
     println!(
-        "{:<28}  {:<16}  {:>15}  {:>27}  {:>12}  {:>12}",
-        "Workload",
-        "Backend",
-        "Mean rank err",
-        "Max rank err (worst q)",
-        "Merged live",
-        "Merge peak"
+        "{:<28}  {:>15}  {:>27}  {:>12}  {:>12}",
+        "Workload", "Mean rank err", "Max rank err (worst q)", "Merged live", "Merge peak"
     );
-    println!("{}", "─".repeat(124));
-}
-
-fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> (u8, u8, u8) {
-    let chroma = value * saturation;
-    let hue_sector = hue / 60.0;
-    let secondary = chroma * (1.0 - (hue_sector.rem_euclid(2.0) - 1.0).abs());
-    let (red, green, blue) = match hue_sector as u8 {
-        0 => (chroma, secondary, 0.0),
-        1 => (secondary, chroma, 0.0),
-        2 => (0.0, chroma, secondary),
-        3 => (0.0, secondary, chroma),
-        4 => (secondary, 0.0, chroma),
-        _ => (chroma, 0.0, secondary),
-    };
-    let offset = value - chroma;
-    let channel = |component: f64| ((component + offset) * 255.0).round() as u8;
-    (channel(red), channel(green), channel(blue))
-}
-
-fn performance_score(value: f64, best: f64, worst: f64) -> f64 {
-    if best == worst {
-        1.0
-    } else {
-        ((worst - value) / (worst - best)).clamp(0.0, 1.0)
-    }
-}
-
-fn color_metric(value: String, score: f64) -> String {
-    // HSV hue 0° is red, 60° is yellow, and 120° is green.
-    let (red, green, blue) = hsv_to_rgb(120.0 * score, 1.0, 1.0);
-    let bold = if score == 1.0 { "1;" } else { "" };
-    format!("\x1b[{bold}38;2;{red};{green};{blue}m{value}\x1b[0m")
+    println!("{}", "─".repeat(106));
 }
 
 fn format_bytes(bytes: usize) -> String {
     format!("{bytes} B")
 }
 
-/// Render a struck-through rule across a metric column.
-///
-/// Backends without a merge implementation must not be called at all, so their cells carry a
-/// line rather than a number. The rule is drawn with box characters so it stays visible on
-/// terminals that ignore the ANSI strikethrough attribute.
-fn struck_cell(width: usize) -> String {
-    format!("\x1b[9;2m{}\x1b[0m", "─".repeat(width))
-}
-
-/// Render struck-through text centered in a metric column, so the reason for the line is
-/// legible without consulting the legend and the row still fits the table rule.
-fn struck_text(text: &str, width: usize) -> String {
-    format!("\x1b[9;2m{text:^width$}\x1b[0m")
+fn print_row(name: &str, accuracy: &Accuracy) {
+    println!(
+        "{name:<28}  {:>15.8}  {:>15.8} (q={:.5})  {:>12}  {:>12}",
+        accuracy.mean_rank_error,
+        accuracy.max_rank_error,
+        accuracy.worst_quantile,
+        format_bytes(accuracy.live_heap_bytes),
+        format_bytes(accuracy.peak_heap_bytes),
+    );
 }
 
 fn report(name: &str, data: &[f32], numel: usize, quantiles: &[f32]) {
-    let results = BACKENDS
-        .iter()
-        .map(|&backend| (backend, measure(backend, data, numel, quantiles)))
-        .collect::<Vec<_>>();
-    let best_mean = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.mean_rank_error)
-        .fold(f64::INFINITY, f64::min);
-    let best_max = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.max_rank_error)
-        .fold(f64::INFINITY, f64::min);
-    let best_live_heap = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.live_heap_bytes)
-        .min()
-        .unwrap_or(0);
-    let best_peak_heap = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.peak_heap_bytes)
-        .min()
-        .unwrap_or(0);
-    let worst_mean = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.mean_rank_error)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let worst_max = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.max_rank_error)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let worst_live_heap = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.live_heap_bytes)
-        .max()
-        .unwrap_or(0);
-    let worst_peak_heap = results
-        .iter()
-        .map(|(_, accuracy)| accuracy.peak_heap_bytes)
-        .max()
-        .unwrap_or(0);
-
-    for (backend, accuracy) in results {
-        let backend_name = format!("{backend:?}");
-        let mean = color_metric(
-            format!("{:>15.8}", accuracy.mean_rank_error),
-            performance_score(accuracy.mean_rank_error, best_mean, worst_mean),
-        );
-        let max = color_metric(
-            format!(
-                "{:>15.8} (q={:.5})",
-                accuracy.max_rank_error, accuracy.worst_quantile
-            ),
-            performance_score(accuracy.max_rank_error, best_max, worst_max),
-        );
-        let live_heap = color_metric(
-            format!("{:>12}", format_bytes(accuracy.live_heap_bytes)),
-            performance_score(
-                accuracy.live_heap_bytes as f64,
-                best_live_heap as f64,
-                worst_live_heap as f64,
-            ),
-        );
-        let peak_heap = color_metric(
-            format!("{:>12}", format_bytes(accuracy.peak_heap_bytes)),
-            performance_score(
-                accuracy.peak_heap_bytes as f64,
-                best_peak_heap as f64,
-                worst_peak_heap as f64,
-            ),
-        );
-        println!("{name:<28}  {backend_name:<16}  {mean}  {max}  {live_heap}  {peak_heap}");
-    }
-    println!();
+    let accuracy = measure(data, numel, quantiles);
+    print_row(name, &accuracy);
 }
 
-/// Measure the tie-aware rank accuracy of `backend`'s tensor-wide merge.
+/// Measure the tie-aware rank accuracy of a tensor-wide merge.
 ///
 /// The merged digest is compared against the exact pooled population of every tensor
 /// position, so this reports the fidelity of the merge itself rather than agreement with
 /// another approximation. Heap figures cover only the merge call and the digest it returns.
 fn measure_merge(
-    backend: Backend,
     data: &[f32],
     numel: usize,
     pooled_truth: &[f32],
     quantiles: &[f32],
 ) -> monatq::Result<Accuracy> {
-    let mut digest = backend.create(&[numel]);
+    let mut digest = TensorDigest::<f32>::new(&[numel]);
     for sample in data.chunks_exact(numel) {
         digest.update(sample)?;
     }
@@ -398,69 +283,9 @@ fn merge_report(name: &str, data: &[f32], numel: usize, quantiles: &[f32]) {
     let mut pooled_truth = data.to_vec();
     pooled_truth.sort_unstable_by(f32::total_cmp);
 
-    // A kernel without a merge implementation reports `Error::Unsupported` rather than
-    // panicking, so the table can simply skip it. Any other error is a real failure and
-    // must not be silently rendered as "unimplemented".
-    let results = BACKENDS
-        .iter()
-        .filter_map(|&backend| {
-            match measure_merge(backend, data, numel, &pooled_truth, quantiles) {
-                Ok(accuracy) => Some((backend, accuracy)),
-                Err(monatq::Error::Unsupported { .. }) => None,
-                Err(error) => panic!("{backend:?} merge failed on {name}: {error}"),
-            }
-        })
-        .collect::<Vec<_>>();
-    let extreme = |select: fn(&Accuracy) -> f64, fold: fn(f64, f64) -> f64, seed: f64| {
-        results
-            .iter()
-            .map(|(_, accuracy)| select(accuracy))
-            .fold(seed, fold)
-    };
-    let best_mean = extreme(|a| a.mean_rank_error, f64::min, f64::INFINITY);
-    let worst_mean = extreme(|a| a.mean_rank_error, f64::max, f64::NEG_INFINITY);
-    let best_max = extreme(|a| a.max_rank_error, f64::min, f64::INFINITY);
-    let worst_max = extreme(|a| a.max_rank_error, f64::max, f64::NEG_INFINITY);
-    let best_live = extreme(|a| a.live_heap_bytes as f64, f64::min, f64::INFINITY);
-    let worst_live = extreme(|a| a.live_heap_bytes as f64, f64::max, f64::NEG_INFINITY);
-    let best_peak = extreme(|a| a.peak_heap_bytes as f64, f64::min, f64::INFINITY);
-    let worst_peak = extreme(|a| a.peak_heap_bytes as f64, f64::max, f64::NEG_INFINITY);
-
-    for &backend in BACKENDS {
-        let backend_name = format!("{backend:?}");
-        let Some((_, accuracy)) = results.iter().find(|(candidate, _)| *candidate == backend)
-        else {
-            println!(
-                "{name:<28}  {backend_name:<16}  {}  {}  {}  {}",
-                struck_cell(15),
-                struck_text("merge unimplemented", 27),
-                struck_cell(12),
-                struck_cell(12),
-            );
-            continue;
-        };
-        let mean = color_metric(
-            format!("{:>15.8}", accuracy.mean_rank_error),
-            performance_score(accuracy.mean_rank_error, best_mean, worst_mean),
-        );
-        let max = color_metric(
-            format!(
-                "{:>15.8} (q={:.5})",
-                accuracy.max_rank_error, accuracy.worst_quantile
-            ),
-            performance_score(accuracy.max_rank_error, best_max, worst_max),
-        );
-        let live_heap = color_metric(
-            format!("{:>12}", format_bytes(accuracy.live_heap_bytes)),
-            performance_score(accuracy.live_heap_bytes as f64, best_live, worst_live),
-        );
-        let peak_heap = color_metric(
-            format!("{:>12}", format_bytes(accuracy.peak_heap_bytes)),
-            performance_score(accuracy.peak_heap_bytes as f64, best_peak, worst_peak),
-        );
-        println!("{name:<28}  {backend_name:<16}  {mean}  {max}  {live_heap}  {peak_heap}");
-    }
-    println!();
+    let accuracy = measure_merge(data, numel, &pooled_truth, quantiles)
+        .unwrap_or_else(|error| panic!("merge failed on {name}: {error}"));
+    print_row(name, &accuracy);
 }
 
 fn laplace_sample(state: &mut u32) -> f32 {
@@ -1072,20 +897,17 @@ fn stress_reports() {
 
 fn main() {
     warm_parallel_runtime();
-    warm_backend_paths();
-    println!("TensorDigest backend accuracy report");
+    warm_digest_paths();
+    println!("TensorDigest accuracy report");
     println!("Lower errors and memory use are better.");
-    println!("Metric colors interpolate in HSV from red (worst) through yellow to green (best).");
     println!(
-        "Heap bytes are measured by the instrumented global allocator, not calculated from backend fields."
+        "Heap bytes are measured by the instrumented global allocator, not calculated from struct fields."
     );
     println!(
-        "Live is retained after flush; peak covers backend construction, update, flush, and ingestion workspace."
+        "Live is retained after flush; peak covers digest construction, update, flush, and ingestion workspace."
     );
     println!("Input data, exact truth, and query outputs are excluded.");
-    println!(
-        "Merge rows compare a tensor-wide merge against the exact pooled population; a struck-through line marks a backend whose merge is unimplemented."
-    );
+    println!("Merge rows compare a tensor-wide merge against the exact pooled population.");
     println!(
         "Stress rows use the adversarial sample count and query grid on streams that are not in the sections above."
     );
