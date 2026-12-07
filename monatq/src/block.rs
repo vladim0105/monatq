@@ -279,20 +279,41 @@ impl BlockLayout {
         operation: &'static str,
     ) -> Result<LayoutChange> {
         let layout = Self::new(shape, config)?;
-        let new_to_old = self.block_order(&layout, operation)?;
-        Ok(LayoutChange {
-            layout,
-            new_to_old,
-            element_order: None,
-        })
+        if self.input_numel != layout.input_numel {
+            return Err(incompatible(operation, "element count must be unchanged"));
+        }
+        if layout.block_count < self.block_count {
+            return Err(incompatible(operation, "it would merge distinct blocks"));
+        }
+        let new_to_old = match self.coarsen_map(&layout, operation)? {
+            CoarsenMap::Identity => None,
+            CoarsenMap::FromElementwise => {
+                return Err(incompatible(operation, "it would merge distinct blocks"));
+            }
+            CoarsenMap::Grouped {
+                offsets,
+                src_blocks,
+            } => {
+                for w in offsets.windows(2) {
+                    if w[1] - w[0] > 1 {
+                        return Err(incompatible(operation, "it would merge distinct blocks"));
+                    }
+                    if w[1] == w[0] {
+                        return Err(incompatible(operation, "it would split a pooled block"));
+                    }
+                }
+                let identity = src_blocks.iter().enumerate().all(|(i, &old)| i == old);
+                (!identity).then_some(src_blocks)
+            }
+        };
+        Ok(LayoutChange { layout, new_to_old })
     }
 
     /// Layout after reordering the tensor axes, numpy `transpose` style: axis `i` of the
     /// result is axis `axes[i]` of this layout. Negative axes count from the end.
     ///
     /// The grouping follows its axis, so every block keeps covering the same elements and
-    /// no summary is lost. The change carries both the block order and the element order, so
-    /// callers can move summaries and rows that are still waiting to be compressed.
+    /// no summary is lost.
     pub(crate) fn permute(&self, axes: &[isize]) -> Result<LayoutChange> {
         let axes = resolve_permutation(self.input_shape.len(), axes)?;
         let shape: Vec<usize> = axes.iter().map(|&axis| self.input_shape[axis]).collect();
@@ -312,30 +333,8 @@ impl BlockLayout {
         debug_assert!(layout.block_count == self.block_count);
         Ok(LayoutChange {
             new_to_old: permuted_indices(&self.shape, &axes),
-            element_order: permuted_indices(&self.input_shape, &axes),
             layout,
         })
-    }
-
-    fn block_order(&self, target: &Self, operation: &'static str) -> Result<Option<Vec<usize>>> {
-        if self.input_numel != target.input_numel {
-            return Err(incompatible(operation, "element count must be unchanged"));
-        }
-        // Elementwise (and any other one-element grouping) is a pure shape change: block i
-        // is flat element i on both sides, so summaries and the row buffer already agree.
-        if self.each_element_is_a_block() && target.each_element_is_a_block() {
-            return Ok(None);
-        }
-        if self.block_count == target.block_count && self.spans_equal(target) {
-            return Ok(None);
-        }
-        if target.block_count > self.block_count {
-            return Err(incompatible(operation, "it would split a pooled block"));
-        }
-        if target.block_count < self.block_count {
-            return Err(incompatible(operation, "it would merge distinct blocks"));
-        }
-        self.permuted_order(target, operation)
     }
 
     pub(crate) fn each_element_is_a_block(&self) -> bool {
@@ -352,39 +351,6 @@ impl BlockLayout {
 
     fn spans_equal(&self, target: &Self) -> bool {
         (0..self.block_count).all(|block| self.span(block) == target.span(block))
-    }
-
-    /// Equal-sized partitions whose compact order may differ.
-    fn permuted_order(&self, target: &Self, operation: &'static str) -> Result<Option<Vec<usize>>> {
-        let mut new_to_old = vec![usize::MAX; target.block_count];
-        let mut identity = true;
-        for old_block in 0..self.block_count {
-            let (start, stride, len) = self.span(old_block);
-            let new_block = target.block_index(start);
-            for step in 1..len {
-                if target.block_index(start + step * stride) != new_block {
-                    return Err(incompatible(operation, "it would split a pooled block"));
-                }
-            }
-            let new_span = target.span(new_block);
-            if new_span != (start, stride, len) {
-                let reason = if new_span.2 > len {
-                    "it would merge distinct blocks"
-                } else {
-                    "it would split a pooled block"
-                };
-                return Err(incompatible(operation, reason));
-            }
-            if new_to_old[new_block] != usize::MAX {
-                return Err(incompatible(operation, "it would merge distinct blocks"));
-            }
-            new_to_old[new_block] = old_block;
-            identity &= new_block == old_block;
-        }
-        if new_to_old.contains(&usize::MAX) {
-            return Err(incompatible(operation, "it would split a pooled block"));
-        }
-        Ok((!identity).then_some(new_to_old))
     }
 
     /// Map each block of `self` into the single block of `target` that contains all of its
@@ -679,9 +645,6 @@ pub(crate) struct LayoutChange {
     pub layout: BlockLayout,
     /// `new_to_old[new_block] = old_block`. `None` means the compact order is unchanged.
     pub new_to_old: Option<Vec<usize>>,
-    /// `element_order[new_flat] = old_flat` for input positions. `None` means rows that are
-    /// still buffered already match the new shape. Only an axis permutation moves elements.
-    pub element_order: Option<Vec<usize>>,
 }
 
 /// Normalize `axes` into a permutation of `0..ndim`.
@@ -746,16 +709,6 @@ fn permuted_indices(shape: &[usize], axes: &[usize]) -> Option<Vec<usize>> {
         .enumerate()
         .any(|(new, &old)| new != old)
         .then_some(order)
-}
-
-/// Reorder the first `rows` buffered rows in place so `row[new] = old_row[order[new]]`.
-pub(crate) fn permute_rows<T: Copy>(buffer: &mut [T], rows: usize, order: &[usize]) {
-    let mut scratch = Vec::with_capacity(order.len());
-    for row in buffer.chunks_exact_mut(order.len()).take(rows) {
-        scratch.clear();
-        scratch.extend(order.iter().map(|&old| row[old]));
-        row.copy_from_slice(&scratch);
-    }
 }
 
 pub(crate) struct SlicePlan {

@@ -1119,17 +1119,11 @@ impl<T: TensorValue> TensorDigest<T> {
         Ok(storage)
     }
 
-    /// Move summaries when the compact block order changes. Pending rows stay put: they
-    /// are stored in flat element order, and a legal retarget keeps each block's elements.
+    /// Move summaries when the compact block order changes.
     fn apply_layout(&mut self, change: crate::block::LayoutChange) {
         if let Some(order) = &change.new_to_old {
             self.states = order.iter().map(|&old| self.states[old]).collect();
             remap_overflow_weights(&mut self.overflow_weights, order);
-        }
-        if let Some(order) = &change.element_order
-            && self.n_buffered > 0
-        {
-            crate::block::permute_rows(&mut self.row_buffer, self.n_buffered, order);
         }
         debug_assert_eq!(
             change.layout.buffer_rows(self.config.buffer_capacity),
@@ -1291,6 +1285,7 @@ impl<T: TensorValue> TensorDigest<T> {
     /// ```
     pub fn permute(&mut self, axes: &[isize]) -> Result<()> {
         let change = self.layout.permute(axes)?;
+        self.flush();
         self.apply_layout(change);
         Ok(())
     }
@@ -2839,7 +2834,6 @@ mod tests {
         storage.apply_layout(crate::block::LayoutChange {
             layout: BlockLayout::default_for(&[2, 2]),
             new_to_old: Some(vec![3, 1, 2, 0]),
-            element_order: None,
         });
         assert_eq!(storage.n_buffered, buffered);
         assert_eq!(storage.row_buffer, pending);
