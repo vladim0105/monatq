@@ -20,12 +20,18 @@ pub(crate) trait StorageOperations<T: TensorValue>: Sized {
     fn permute(&mut self, axes: &[isize]) -> Result<()>;
     fn total_weight(&self, idx: usize) -> Result<u32>;
     fn update(&mut self, data: &[T]) -> Result<()>;
+    fn update_batch(&mut self, data: &[T]) -> Result<()>;
     fn flush(&mut self);
     fn quantile(&mut self, q: f32) -> Vec<f32>;
+    fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()>;
     fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>>;
     fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>>;
+    fn cdf(&mut self, x: f32) -> Vec<f32>;
+    fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>>;
+    fn merge(&mut self, other: &mut Self) -> Result<()>;
     fn merge_cells(&mut self, indices: &[usize]) -> Result<Self>;
     fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self>;
+    fn merge_axis(&mut self, axis: isize) -> Result<Self>;
     fn merge_all(&mut self) -> Result<Self>;
     fn analyze(&mut self) -> Result<Vec<crate::Distribution>>;
     fn without_zeros(&mut self) -> Result<Self>;
@@ -49,7 +55,7 @@ pub(crate) trait StorageOperations<T: TensorValue>: Sized {
 /// The marker parameter selects a concrete optimized storage layout at compile time; no
 /// runtime enum or dynamic dispatch is used.
 ///
-/// `K` defaults to [`RankKnot`], which implements the full contract in 208 bytes of state
+/// `K` defaults to [`RankKnot`], which implements the full contract in 268 bytes of state
 /// per tensor position. Name a kernel explicitly to override it:
 ///
 /// ```
@@ -217,13 +223,20 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     /// Add one row-major tensor sample.
     ///
     /// Fails with [`crate::Error::ShapeMismatch`] if `data` does not have exactly
-    /// [`Self::numel`] elements. The digest is left untouched in that case.
-    ///
-    /// NaN input is a documented precondition rather than a checked one: it is not rejected
-    /// here and will panic during compression (during update in direct/block mode, otherwise
-    /// during a later flush).
+    /// [`Self::numel`] elements, or [`crate::Error::InvalidInput`] if [`RankKnot`] receives a
+    /// `NaN` value. The digest is left untouched on error.
     pub fn update(&mut self, data: &[T]) -> Result<()> {
         self.storage.update(data)
+    }
+
+    /// Add a contiguous batch of `N` row-major tensor samples (`data.len() == N * numel()`).
+    ///
+    /// Fails with [`crate::Error::ShapeMismatch`] if `data.len()` is not a multiple of
+    /// [`Self::numel`], or [`crate::Error::InvalidInput`] if [`RankKnot`] receives a `NaN`
+    /// value. When the batch is at least as large as the internal row buffer, it is
+    /// compressed directly without copying into the row buffer.
+    pub fn update_batch(&mut self, data: &[T]) -> Result<()> {
+        self.storage.update_batch(data)
     }
 
     /// Flush buffered samples into the kernel storage.
@@ -234,6 +247,14 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     /// Compute one quantile per statistical block, in compact row-major block shape.
     pub fn quantile(&mut self, q: f32) -> Vec<f32> {
         self.storage.quantile(q)
+    }
+
+    /// Compute one quantile per statistical block directly into a caller-provided slice of
+    /// length [`Self::block_count`], avoiding output allocation.
+    ///
+    /// Fails with [`crate::Error::ShapeMismatch`] if `out.len() != self.block_count()`.
+    pub fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
+        self.storage.quantile_into(q, out)
     }
 
     /// Compute several quantiles per statistical block.
@@ -248,6 +269,28 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
         self.storage.cell_quantiles(idx, qs)
     }
 
+    /// Estimate the empirical CDF `P(X <= x)` for every statistical block, in compact
+    /// row-major block shape.
+    pub fn cdf(&mut self, x: f32) -> Vec<f32> {
+        self.storage.cdf(x)
+    }
+
+    /// Estimate the empirical CDF `P(X <= x)` for each value in `xs` at one atomic block.
+    ///
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
+        self.storage.cell_cdf(idx, xs)
+    }
+
+    /// Merge another digest of the same shape and block layout into `self` block-by-block.
+    ///
+    /// Both digests are flushed first. Fails with [`crate::Error::IncompatibleLayout`] if
+    /// `self` and `other` do not have identical shapes and block configurations, leaving
+    /// `self` unchanged.
+    pub fn merge(&mut self, other: &mut Self) -> Result<()> {
+        self.storage.merge(&mut other.storage)
+    }
+
     /// Merge selected atomic blocks into a scalar digest.
     ///
     /// Fails with [`crate::Error::IndexOutOfBounds`] for an invalid block index.
@@ -257,12 +300,20 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
 
     /// Merge selected leading-dimension channels into one channel digest.
     ///
-    /// Fails with [`crate::Error::Unsupported`] if the selected kernel does not implement
-    /// merging, or [`crate::Error::IndexOutOfBounds`] for an invalid channel.
+    /// Fails with [`crate::Error::IndexOutOfBounds`] for an invalid channel.
     pub fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
         self.storage
             .merge_channels(channel_indices)
             .map(Self::from_storage)
+    }
+
+    /// Merge every block along `axis` of [`Self::block_shape`], reducing that axis out of the
+    /// resulting elementwise digest. Negative axes count from the end (`-1` is the last axis).
+    ///
+    /// Fails with [`crate::Error::InvalidConfig`] if `axis` does not name an existing block
+    /// axis. Merging the only axis of a 1-D digest produces a `[1]` scalar digest.
+    pub fn merge_axis(&mut self, axis: isize) -> Result<Self> {
+        self.storage.merge_axis(axis).map(Self::from_storage)
     }
 
     /// Merge every atomic block exactly once into a scalar digest.
@@ -271,17 +322,11 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     }
 
     /// Analyze the distribution of every statistical block, in compact row-major order.
-    ///
-    /// Fails with [`crate::Error::Unsupported`] if the selected kernel does not implement
-    /// analysis.
     pub fn analyze(&mut self) -> Result<Vec<crate::Distribution>> {
         self.storage.analyze()
     }
 
     /// Return a copy with values centered at zero removed.
-    ///
-    /// Fails with [`crate::Error::Unsupported`] if the selected kernel does not implement
-    /// zero filtering.
     pub fn without_zeros(&mut self) -> Result<Self> {
         self.storage.without_zeros().map(Self::from_storage)
     }
@@ -369,5 +414,13 @@ impl<T: TensorValue> TensorDigest<T, RankKnot> {
     pub fn cell_max(&mut self, idx: usize) -> Result<f32> {
         crate::error::check_index(idx, self.block_count())?;
         Ok(self.storage.cell_max(idx))
+    }
+
+    /// Return the active weighted support knots for one atomic block in ascending value order.
+    ///
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_knots(&mut self, idx: usize) -> Result<Vec<crate::Knot>> {
+        crate::error::check_index(idx, self.block_count())?;
+        Ok(self.storage.cell_knots(idx))
     }
 }

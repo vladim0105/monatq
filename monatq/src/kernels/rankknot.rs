@@ -405,6 +405,24 @@ impl<T: TensorValue> RankKnotStorage<T> {
         self.states[idx].max
     }
 
+    /// Callers reach this through `TensorDigest`, which validates `idx` first.
+    pub(crate) fn cell_knots(&mut self, idx: usize) -> Vec<crate::Knot> {
+        self.flush();
+        let state = &self.states[idx];
+        let mut knots = Vec::new();
+        for (i, &count) in state.counts.iter().enumerate() {
+            if count == 0 {
+                break;
+            }
+            knots.push(crate::Knot {
+                value: state.values[i],
+                count,
+                pure: state.pure_mask & (1_u32 << i) != 0,
+            });
+        }
+        knots
+    }
+
     /// Number of atomic blocks per channel in compact block geometry.
     fn spatial_size(&self) -> usize {
         let shape = self.layout.shape();
@@ -466,6 +484,103 @@ impl<T: TensorValue> RankKnotStorage<T> {
         self.flush();
         let count = self.layout.block_count();
         self.merge_n(count, &|offset| offset)
+    }
+
+    /// Merge another digest with identical shape and block layout into `self` block-by-block.
+    pub(crate) fn merge(&mut self, other: &mut Self) -> Result<()> {
+        if self.layout != other.layout {
+            return Err(crate::Error::IncompatibleLayout {
+                operation: "merge",
+                reason: "digests must have the same shape and block layout",
+            });
+        }
+        self.flush();
+        other.flush();
+        let self_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
+        let other_overflows: &[(usize, u64)] = other.overflow_weights.as_slice();
+        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+        self.states
+            .par_iter_mut()
+            .zip(other.states.par_iter())
+            .enumerate()
+            .with_min_len(64)
+            .for_each_init(
+                || {
+                    (
+                        Vec::with_capacity(2 * RANK_KNOT_K),
+                        [0_usize; RANK_KNOT_K - 1],
+                    )
+                },
+                |(entries, boundaries), (pos, (dst, src))| {
+                    let w_self =
+                        overflow_weight_for(self_overflows, pos).unwrap_or_else(|| count_total(dst));
+                    let w_other = overflow_weight_for(other_overflows, pos)
+                        .unwrap_or_else(|| count_total(src));
+                    let (merged, weight) =
+                        compress_support(&[(*dst, w_self), (*src, w_other)], entries, boundaries);
+                    *dst = merged;
+                    if weight > count_total(dst) {
+                        new_overflows.lock().unwrap().push((pos, weight));
+                    }
+                },
+            );
+
+        let updates = new_overflows.into_inner().unwrap();
+        upsert_overflow_weights(&mut self.overflow_weights, &updates);
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        Ok(())
+    }
+
+    /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.
+    pub(crate) fn merge_axis(&mut self, axis: isize) -> Result<Self> {
+        self.flush();
+        let (out_shape, _outer, axis_len, inner) =
+            crate::block::resolve_merge_axis(self.layout.shape(), axis)?;
+        let mut merged = RankKnotStorage::with_config(&out_shape, self.config);
+        if axis_len == 0 || merged.states.is_empty() {
+            return Ok(merged);
+        }
+        let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+        merged
+            .states
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(64)
+            .for_each_init(
+                || {
+                    (
+                        Vec::with_capacity(MERGE_ENTRY_BUDGET),
+                        [0_usize; RANK_KNOT_K - 1],
+                    )
+                },
+                |(entries, boundaries), (out_idx, dst)| {
+                    let outer_idx = out_idx / inner;
+                    let inner_idx = out_idx % inner;
+                    let base = outer_idx * axis_len;
+                    let (state, weight) = self
+                        .merge_range(
+                            0,
+                            axis_len,
+                            &|k| (base + k) * inner + inner_idx,
+                            entries,
+                            boundaries,
+                        )
+                        .expect("resolved axis indices are in bounds");
+                    *dst = state;
+                    if weight > count_total(dst) {
+                        new_overflows.lock().unwrap().push((out_idx, weight));
+                    }
+                },
+            );
+        let updates = new_overflows.into_inner().unwrap();
+        upsert_overflow_weights(&mut merged.overflow_weights, &updates);
+        merged.sample_count = if merged.states.len() == 1 {
+            merged.observation_weight(0)
+        } else {
+            self.sample_count.saturating_mul(axis_len as u64)
+        };
+        Ok(merged)
     }
 
     /// Balanced merge of `len` blocks addressed by `index_of`.
@@ -941,6 +1056,79 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(())
     }
 
+    fn update_batch(&mut self, data: &[T]) -> Result<()> {
+        let input_numel = self.layout.input_numel();
+        if input_numel == 0 {
+            return check_sample_len(data.len(), 0);
+        }
+        if !data.len().is_multiple_of(input_numel) {
+            return Err(crate::Error::ShapeMismatch {
+                expected: input_numel,
+                actual: data.len(),
+            });
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if T::contains_nan(data) {
+            return Err(crate::Error::InvalidInput {
+                reason: "NaN values are not supported by RankKnot",
+            });
+        }
+        let total_rows = data.len() / input_numel;
+        if self.buffer_rows == 0 {
+            Self::process_batch(
+                &self.layout,
+                &mut self.states,
+                &mut self.overflow_weights,
+                &mut self.sample_count,
+                data,
+                total_rows,
+            );
+            return Ok(());
+        }
+
+        let mut row_offset = 0;
+        if self.n_buffered > 0 {
+            let space = self.buffer_rows - self.n_buffered;
+            let take = total_rows.min(space);
+            let dst_start = self.n_buffered * input_numel;
+            let len = take * input_numel;
+            self.row_buffer[dst_start..dst_start + len].copy_from_slice(&data[..len]);
+            self.n_buffered += take;
+            row_offset += take;
+            if self.n_buffered == self.buffer_rows {
+                self.flush();
+            }
+        }
+
+        // Process full buffer-sized chunks directly without copying into `row_buffer`.
+        while total_rows - row_offset >= self.buffer_rows {
+            let chunk_start = row_offset * input_numel;
+            let chunk_end = (row_offset + self.buffer_rows) * input_numel;
+            Self::process_batch(
+                &self.layout,
+                &mut self.states,
+                &mut self.overflow_weights,
+                &mut self.sample_count,
+                &data[chunk_start..chunk_end],
+                self.buffer_rows,
+            );
+            row_offset += self.buffer_rows;
+        }
+
+        let tail = total_rows - row_offset;
+        if tail > 0 {
+            if self.row_buffer.is_empty() {
+                self.row_buffer = vec![T::from_f32(0.0); input_numel * self.buffer_rows];
+            }
+            let src_start = row_offset * input_numel;
+            self.row_buffer[..tail * input_numel].copy_from_slice(&data[src_start..]);
+            self.n_buffered = tail;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) {
         if self.n_buffered == 0 {
             return;
@@ -963,6 +1151,16 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
             .with_min_len(64)
             .map(|state| query(state, q))
             .collect()
+    }
+
+    fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
+        check_sample_len(out.len(), self.states.len())?;
+        self.flush();
+        out.par_iter_mut()
+            .zip(self.states.par_iter())
+            .with_min_len(64)
+            .for_each(|(dst, state)| *dst = query(state, q));
+        Ok(())
     }
 
     fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
@@ -1003,12 +1201,43 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(out)
     }
 
+    fn cdf(&mut self, x: f32) -> Vec<f32> {
+        self.flush();
+        self.states
+            .par_iter()
+            .with_min_len(64)
+            .map(|state| cdf_state(state, x))
+            .collect()
+    }
+
+    fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
+        check_index(idx, self.layout.block_count())?;
+        self.flush();
+        let state = &self.states[idx];
+        if state.counts[0] == 0 {
+            return Ok(vec![0.0; xs.len()]);
+        }
+        let total = count_total(state) as f64;
+        Ok(xs
+            .iter()
+            .map(|&x| cdf_with_total(state, total, x))
+            .collect())
+    }
+
+    fn merge(&mut self, other: &mut Self) -> Result<()> {
+        RankKnotStorage::merge(self, other)
+    }
+
     fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
         RankKnotStorage::merge_cells(self, indices)
     }
 
     fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
         RankKnotStorage::merge_channels(self, channel_indices)
+    }
+
+    fn merge_axis(&mut self, axis: isize) -> Result<Self> {
+        RankKnotStorage::merge_axis(self, axis)
     }
 
     fn merge_all(&mut self) -> Result<Self> {
@@ -1768,6 +1997,68 @@ fn interpolate(left_q: f64, left: f32, right_q: f64, right: f32, q: f64) -> f32 
     }
     let fraction = ((q - left_q) / (right_q - left_q)).clamp(0.0, 1.0);
     (left as f64 + (right as f64 - left as f64) * fraction) as f32
+}
+
+fn cdf_state(state: &RankKnotState, x: f32) -> f32 {
+    if state.counts[0] == 0 {
+        return 0.0;
+    }
+    let total = count_total(state) as f64;
+    cdf_with_total(state, total, x)
+}
+
+#[inline]
+fn interpolate_rank(left_val: f32, left_rank: f64, right_val: f32, right_rank: f64, x: f32) -> f64 {
+    if right_val <= left_val || !left_val.is_finite() || !right_val.is_finite() {
+        return right_rank;
+    }
+    let fraction = ((x as f64 - left_val as f64) / (right_val as f64 - left_val as f64))
+        .clamp(0.0, 1.0);
+    left_rank + (right_rank - left_rank) * fraction
+}
+
+#[inline]
+fn cdf_with_total(state: &RankKnotState, total: f64, x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x < state.min {
+        return 0.0;
+    }
+    if x >= state.max {
+        return 1.0;
+    }
+    let mut prev_rank = 0.0_f64;
+    let mut prev_val = state.min;
+    let mut cumulative = 0_u64;
+    for index in 0..RANK_KNOT_K {
+        let count = u64::from(state.counts[index]);
+        if count == 0 {
+            break;
+        }
+        let left = cumulative as f64;
+        cumulative += count;
+        let right = cumulative as f64;
+        let val = state.values[index];
+        if state.pure_mask & (1_u32 << index) != 0 {
+            if x < val {
+                return (interpolate_rank(prev_val, prev_rank, val, left, x) / total) as f32;
+            }
+            if x == val {
+                return (right / total) as f32;
+            }
+            prev_rank = right;
+            prev_val = val;
+        } else {
+            let rank = (left + right) * 0.5;
+            if x <= val {
+                return (interpolate_rank(prev_val, prev_rank, val, rank, x) / total) as f32;
+            }
+            prev_rank = rank;
+            prev_val = val;
+        }
+    }
+    (interpolate_rank(prev_val, prev_rank, state.max, total, x) / total) as f32
 }
 
 #[inline]

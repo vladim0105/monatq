@@ -491,6 +491,34 @@ pub(crate) fn permute_rows<T: Copy>(buffer: &mut [T], rows: usize, order: &[usiz
     }
 }
 
+/// Resolve a signed axis against `block_shape` for `merge_axis`, returning
+/// `(output_shape, outer, axis_len, inner)`.
+pub(crate) fn resolve_merge_axis(
+    block_shape: &[usize],
+    axis: isize,
+) -> Result<(Vec<usize>, usize, usize, usize)> {
+    let resolved = if axis < 0 {
+        block_shape.len().checked_sub(axis.unsigned_abs())
+    } else {
+        Some(axis as usize)
+    }
+    .filter(|&a| a < block_shape.len())
+    .ok_or(Error::InvalidConfig {
+        parameter: "merge axis",
+        message: "must name an existing block axis",
+    })?;
+    let outer: usize = block_shape[..resolved].iter().product();
+    let axis_len = block_shape[resolved];
+    let inner: usize = block_shape[resolved + 1..].iter().product();
+    let mut out_shape = Vec::with_capacity(block_shape.len().saturating_sub(1).max(1));
+    out_shape.extend_from_slice(&block_shape[..resolved]);
+    out_shape.extend_from_slice(&block_shape[resolved + 1..]);
+    if out_shape.is_empty() {
+        out_shape.push(1);
+    }
+    Ok((out_shape, outer, axis_len, inner))
+}
+
 fn incompatible(operation: &'static str, reason: &'static str) -> Error {
     Error::IncompatibleLayout { operation, reason }
 }

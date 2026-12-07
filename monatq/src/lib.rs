@@ -12,7 +12,7 @@ pub mod tensor_value;
 pub use block::BlockConfig;
 pub use distribution::Distribution;
 pub use error::{Error, Result};
-pub use kernels::{DigestKernel, RankKnot, RankKnotConfig, TDigest, TDigestConfig};
+pub use kernels::{DigestKernel, Knot, RankKnot, RankKnotConfig, TDigest, TDigestConfig};
 pub use tensor_digest::TensorDigest;
 pub use tensor_value::TensorValue;
 

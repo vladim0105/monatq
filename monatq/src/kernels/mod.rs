@@ -17,6 +17,17 @@ pub struct TDigest;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RankKnot;
 
+/// One weighted support location in a [`RankKnot`] summary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knot {
+    /// Representative value (exact for pure knots, weighted mean for mixed knots).
+    pub value: f32,
+    /// Stored observation count for this knot.
+    pub count: u32,
+    /// `true` when this knot represents one exact repeated value rather than a merged group.
+    pub pure: bool,
+}
+
 /// Configuration for the RankKnot kernel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RankKnotConfig {

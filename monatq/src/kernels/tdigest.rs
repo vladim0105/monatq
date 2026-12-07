@@ -578,11 +578,82 @@ impl<T: TensorValue> StorageOperations<T> for TDigestStorage<T> {
         self.update(data);
         Ok(())
     }
+    fn update_batch(&mut self, data: &[T]) -> crate::Result<()> {
+        let input_numel = self.layout.input_numel();
+        if input_numel == 0 {
+            return crate::error::check_sample_len(data.len(), 0);
+        }
+        if !data.len().is_multiple_of(input_numel) {
+            return Err(crate::Error::ShapeMismatch {
+                expected: input_numel,
+                actual: data.len(),
+            });
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let total_rows = data.len() / input_numel;
+        if self.buffer_rows == 0 {
+            self.process_data(data, total_rows);
+            return Ok(());
+        }
+        let mut row_offset = 0;
+        if self.n_buffered > 0 {
+            let space = self.buffer_rows - self.n_buffered;
+            let take = total_rows.min(space);
+            let dst_start = self.n_buffered * input_numel;
+            let len = take * input_numel;
+            self.row_buffer[dst_start..dst_start + len].copy_from_slice(&data[..len]);
+            self.n_buffered += take;
+            row_offset += take;
+            if self.n_buffered == self.buffer_rows {
+                self.flush();
+            }
+        }
+        if total_rows - row_offset >= self.buffer_rows {
+            let rem = total_rows - row_offset;
+            let direct_rows = rem - (rem % self.buffer_rows);
+            let start = row_offset * input_numel;
+            let end = (row_offset + direct_rows) * input_numel;
+            self.process_data(&data[start..end], direct_rows);
+            row_offset += direct_rows;
+        }
+        let tail = total_rows - row_offset;
+        if tail > 0 {
+            let start = row_offset * input_numel;
+            self.row_buffer[..tail * input_numel].copy_from_slice(&data[start..]);
+            self.n_buffered = tail;
+        }
+        Ok(())
+    }
     fn flush(&mut self) {
         self.flush()
     }
     fn quantile(&mut self, q: f32) -> Vec<f32> {
         self.quantile(q)
+    }
+    fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> crate::Result<()> {
+        crate::error::check_sample_len(out.len(), self.layout.block_count())?;
+        self.flush();
+        let max_centroids = self.max_centroids;
+        out.par_iter_mut()
+            .zip(self.centroids_means.par_chunks(max_centroids))
+            .zip(self.centroids_weights.par_chunks(max_centroids))
+            .zip(self.n_centroids.par_iter())
+            .zip(self.total_weights.par_iter())
+            .zip(self.mins.par_iter())
+            .zip(self.maxs.par_iter())
+            .for_each(|((((((dst, means), weights), &nc), &tw), &min_v), &max_v)| {
+                *dst = quantile_from_centroids(
+                    &means[..nc],
+                    &weights[..nc],
+                    tw as f32,
+                    min_v.to_f32(),
+                    max_v.to_f32(),
+                    q,
+                );
+            });
+        Ok(())
     }
     fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
         self.quantiles(qs)
@@ -590,6 +661,100 @@ impl<T: TensorValue> StorageOperations<T> for TDigestStorage<T> {
     fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> crate::Result<Vec<f32>> {
         crate::error::check_index(idx, self.layout.block_count())?;
         Ok(self.cell_quantiles(idx, qs))
+    }
+    fn cdf(&mut self, x: f32) -> Vec<f32> {
+        self.flush();
+        let max_centroids = self.max_centroids;
+        self.centroids_means
+            .par_chunks(max_centroids)
+            .zip(self.centroids_weights.par_chunks(max_centroids))
+            .zip(self.n_centroids.par_iter())
+            .zip(self.total_weights.par_iter())
+            .zip(self.mins.par_iter())
+            .zip(self.maxs.par_iter())
+            .map(|(((((means, weights), &nc), &tw), &min_v), &max_v)| {
+                cdf_from_centroids(
+                    &means[..nc],
+                    &weights[..nc],
+                    tw as f64,
+                    min_v.to_f32(),
+                    max_v.to_f32(),
+                    x,
+                )
+            })
+            .collect()
+    }
+    fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> crate::Result<Vec<f32>> {
+        crate::error::check_index(idx, self.layout.block_count())?;
+        self.flush();
+        let start = idx * self.max_centroids;
+        let nc = self.n_centroids[idx];
+        let means = &self.centroids_means[start..start + nc];
+        let weights = &self.centroids_weights[start..start + nc];
+        let tw = self.total_weights[idx] as f64;
+        let min_v = self.mins[idx].to_f32();
+        let max_v = self.maxs[idx].to_f32();
+        Ok(xs
+            .iter()
+            .map(|&x| cdf_from_centroids(means, weights, tw, min_v, max_v, x))
+            .collect())
+    }
+    fn merge(&mut self, other: &mut Self) -> crate::Result<()> {
+        if self.layout != other.layout {
+            return Err(crate::Error::IncompatibleLayout {
+                operation: "merge",
+                reason: "digests must have the same shape and block layout",
+            });
+        }
+        self.flush();
+        other.flush();
+        let self_mc = self.max_centroids;
+        let other_mc = other.max_centroids;
+        let compression = self.compression;
+        self.centroids_means
+            .par_chunks_mut(self_mc)
+            .zip(self.centroids_weights.par_chunks_mut(self_mc))
+            .zip(self.n_centroids.par_iter_mut())
+            .zip(self.total_weights.par_iter_mut())
+            .zip(self.mins.par_iter_mut())
+            .zip(self.maxs.par_iter_mut())
+            .enumerate()
+            .for_each(
+                |(idx, (((((dst_m, dst_w), dst_nc), dst_tw), dst_min), dst_max))| {
+                    let other_nc = other.n_centroids[idx];
+                    if other_nc == 0 {
+                        return;
+                    }
+                    let o_start = idx * other_mc;
+                    let mut all: Vec<(f32, u32)> = Vec::with_capacity(*dst_nc + other_nc);
+                    for i in 0..*dst_nc {
+                        all.push((dst_m[i], dst_w[i]));
+                    }
+                    for i in 0..other_nc {
+                        all.push((
+                            other.centroids_means[o_start + i],
+                            other.centroids_weights[o_start + i],
+                        ));
+                    }
+                    all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let (all_means, all_weights): (Vec<f32>, Vec<u32>) = all.into_iter().unzip();
+                    *dst_nc = 0;
+                    *dst_tw = 0;
+                    compress::<false, f32>(
+                        dst_m,
+                        dst_w,
+                        dst_nc,
+                        dst_tw,
+                        &all_means,
+                        &all_weights,
+                        compression,
+                        self_mc,
+                    );
+                    update_min(dst_min, other.mins[idx]);
+                    update_max(dst_max, other.maxs[idx]);
+                },
+            );
+        Ok(())
     }
     fn merge_cells(&mut self, indices: &[usize]) -> crate::Result<Self> {
         for &idx in indices {
@@ -611,6 +776,68 @@ impl<T: TensorValue> StorageOperations<T> for TDigestStorage<T> {
             crate::error::check_index(end, self.layout.block_count())?;
         }
         Ok(TDigestStorage::merge_channels(self, channel_indices))
+    }
+    fn merge_axis(&mut self, axis: isize) -> crate::Result<Self> {
+        self.flush();
+        let (out_shape, _outer, axis_len, inner) =
+            crate::block::resolve_merge_axis(self.layout.shape(), axis)?;
+        let mut merged = TDigestStorage::with_layout(
+            BlockLayout::default_for(&out_shape),
+            self.compression,
+            self.buffer_capacity,
+        );
+        if axis_len == 0 || merged.n_centroids.is_empty() {
+            return Ok(merged);
+        }
+        let mc = self.max_centroids;
+        let out_mc = merged.max_centroids;
+        let compression = merged.compression;
+        merged
+            .centroids_means
+            .par_chunks_mut(out_mc)
+            .zip(merged.centroids_weights.par_chunks_mut(out_mc))
+            .zip(merged.n_centroids.par_iter_mut())
+            .zip(merged.total_weights.par_iter_mut())
+            .zip(merged.mins.par_iter_mut())
+            .zip(merged.maxs.par_iter_mut())
+            .enumerate()
+            .for_each(
+                |(out_idx, (((((dst_m, dst_w), dst_nc), dst_tw), dst_min), dst_max))| {
+                    let outer_idx = out_idx / inner;
+                    let inner_idx = out_idx % inner;
+                    let base = outer_idx * axis_len;
+                    let mut all: Vec<(f32, u32)> = Vec::new();
+                    for k in 0..axis_len {
+                        let idx = (base + k) * inner + inner_idx;
+                        let start = idx * mc;
+                        let nc = self.n_centroids[idx];
+                        for i in 0..nc {
+                            all.push((
+                                self.centroids_means[start + i],
+                                self.centroids_weights[start + i],
+                            ));
+                        }
+                        update_min(dst_min, self.mins[idx]);
+                        update_max(dst_max, self.maxs[idx]);
+                    }
+                    if all.is_empty() {
+                        return;
+                    }
+                    all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let (all_means, all_weights): (Vec<f32>, Vec<u32>) = all.into_iter().unzip();
+                    compress::<false, f32>(
+                        dst_m,
+                        dst_w,
+                        dst_nc,
+                        dst_tw,
+                        &all_means,
+                        &all_weights,
+                        compression,
+                        out_mc,
+                    );
+                },
+            );
+        Ok(merged)
     }
     fn merge_all(&mut self) -> crate::Result<Self> {
         Ok(TDigestStorage::merge_all(self))
@@ -1061,6 +1288,53 @@ fn quantile_from_centroids(
     }
 
     max_v
+}
+
+fn cdf_from_centroids(
+    means: &[f32],
+    weights: &[u32],
+    total: f64,
+    min_v: f32,
+    max_v: f32,
+    x: f32,
+) -> f32 {
+    if means.is_empty() || total <= 0.0 {
+        return 0.0;
+    }
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x < min_v {
+        return 0.0;
+    }
+    if x >= max_v {
+        return 1.0;
+    }
+    let mut prev_val = min_v as f64;
+    let mut prev_rank = 0.0_f64;
+    let mut cumulative = 0.0_f64;
+    let xf = x as f64;
+    for (&m, &w) in means.iter().zip(weights.iter()) {
+        let wf = w as f64;
+        let rank = cumulative + wf * 0.5;
+        let mf = m as f64;
+        if xf <= mf {
+            if mf <= prev_val || !prev_val.is_finite() || !mf.is_finite() {
+                return (rank / total) as f32;
+            }
+            let frac = ((xf - prev_val) / (mf - prev_val)).clamp(0.0, 1.0);
+            return ((prev_rank + (rank - prev_rank) * frac) / total) as f32;
+        }
+        cumulative += wf;
+        prev_val = mf;
+        prev_rank = rank;
+    }
+    let maxf = max_v as f64;
+    if maxf <= prev_val || !prev_val.is_finite() || !maxf.is_finite() {
+        return 1.0;
+    }
+    let frac = ((xf - prev_val) / (maxf - prev_val)).clamp(0.0, 1.0);
+    ((prev_rank + (total - prev_rank) * frac) / total) as f32
 }
 
 #[cfg(test)]
