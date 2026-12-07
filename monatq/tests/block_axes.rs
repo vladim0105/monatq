@@ -22,9 +22,11 @@ fn signed_axes() {
             assert_eq!(negative.block_shape(), positive.block_shape());
             positive.update(&values).unwrap();
             negative.update(&values).unwrap();
+            positive.flush();
+            negative.flush();
             assert_eq!(
-                negative.quantiles(&[0., 0.5, 1.]),
-                positive.quantiles(&[0., 0.5, 1.])
+                negative.quantiles(&[0., 0.5, 1.]).unwrap(),
+                positive.quantiles(&[0., 0.5, 1.]).unwrap()
             );
             // Normalized axes produce identical stored layouts, regardless of spelling.
             let bytes = negative.to_bytes().unwrap();
@@ -33,7 +35,9 @@ fn signed_axes() {
             assert_eq!(resolved_axis(&restored), axis);
             restored.update(&values).unwrap();
             negative.update(&values).unwrap();
-            assert_eq!(restored.quantile(0.5), negative.quantile(0.5));
+            restored.flush();
+            negative.flush();
+            assert_eq!(restored.quantile(0.5).unwrap(), negative.quantile(0.5).unwrap());
         }
     }
     for axis in [isize::MIN, -4, 3, isize::MAX] {

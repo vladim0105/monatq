@@ -6,6 +6,7 @@ fn make_digest(values: impl IntoIterator<Item = f32>) -> TensorDigest<f32> {
     for v in values {
         td.update(&[v]).unwrap();
     }
+    td.flush();
     td
 }
 
@@ -45,18 +46,18 @@ fn family_cases() -> [(Distribution, Vec<f32>); 4] {
 fn analyze_reference_families() {
     for (expected, values) in family_cases() {
         let d = make_digest(values);
-        assert_eq!(d.analyze(), vec![expected], "family {expected:?}");
+        assert_eq!(d.analyze().unwrap(), vec![expected], "family {expected:?}");
     }
 }
 
 #[test]
 fn analyze_degenerate_and_empty() {
     let d = make_digest(std::iter::repeat_n(5.0f32, 200));
-    assert_eq!(d.analyze()[0], Distribution::Unknown);
+    assert_eq!(d.analyze().unwrap()[0], Distribution::Unknown);
 
     let empty = TensorDigest::<f32>::new(&[3]);
     assert_eq!(
-        empty.analyze(),
+        empty.analyze().unwrap(),
         vec![
             Distribution::Unknown,
             Distribution::Unknown,
@@ -77,7 +78,7 @@ fn analyze_binormal() {
         .collect();
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let d = make_digest(vals);
-    assert_eq!(d.analyze()[0], Distribution::BiNormal);
+    assert_eq!(d.analyze().unwrap()[0], Distribution::BiNormal);
 }
 
 #[test]
@@ -88,9 +89,10 @@ fn analyze_tensor_positions_independently() {
         let row = cases.each_ref().map(|(_, values)| values[i]);
         td.update(&row).unwrap();
     }
+    td.flush();
 
     let expected: Vec<_> = cases.into_iter().map(|(family, _)| family).collect();
-    assert_eq!(td.analyze(), expected);
+    assert_eq!(td.analyze().unwrap(), expected);
 }
 
 #[test]
@@ -101,8 +103,8 @@ fn analyze_small_n() {
     let normal_d = make_digest(samples(&normal_dist, 500));
     let uniform_d = make_digest(samples(&uniform_dist, 500));
 
-    assert_eq!(normal_d.analyze()[0], Distribution::Normal);
-    assert_eq!(uniform_d.analyze()[0], Distribution::Uniform);
+    assert_eq!(normal_d.analyze().unwrap()[0], Distribution::Normal);
+    assert_eq!(uniform_d.analyze().unwrap()[0], Distribution::Uniform);
 }
 
 #[test]
@@ -113,12 +115,12 @@ fn without_zeros_recovers_the_shape_a_zero_spike_was_hiding() {
     values.sort_by(f32::total_cmp);
 
     let td = make_digest(values);
-    assert_eq!(td.quantile(0.25)[0], 0.0);
-    assert_eq!(td.quantile(0.5)[0], 0.0);
-    assert_eq!(td.quantile(0.75)[0], 0.0);
+    assert_eq!(td.quantile(0.25).unwrap()[0], 0.0);
+    assert_eq!(td.quantile(0.5).unwrap()[0], 0.0);
+    assert_eq!(td.quantile(0.75).unwrap()[0], 0.0);
 
-    let filtered = td.without_zeros();
-    let (q25, q75) = (filtered.quantile(0.25)[0], filtered.quantile(0.75)[0]);
+    let filtered = td.without_zeros().unwrap();
+    let (q25, q75) = (filtered.quantile(0.25).unwrap()[0], filtered.quantile(0.75).unwrap()[0]);
     assert!(q25 < -0.3, "q25 {q25} should have opened out below zero");
     assert!(q75 > 0.3, "q75 {q75} should have opened out above zero");
     assert!(
@@ -138,23 +140,24 @@ fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
         td.update(&[step as f32]).unwrap();
     }
     td.update(&[-42.0]).unwrap();
+    td.flush();
 
-    let filtered = td.without_zeros();
-    assert_eq!(filtered.min()[0], -42.0);
-    assert_eq!(filtered.max()[0], 100.0);
-    assert_eq!(filtered.quantile(0.0)[0], -42.0);
-    assert_eq!(filtered.quantile(1.0)[0], 100.0);
-    let _ = filtered.merge_all();
+    let filtered = td.without_zeros().unwrap();
+    assert_eq!(filtered.min().unwrap()[0], -42.0);
+    assert_eq!(filtered.max().unwrap()[0], 100.0);
+    assert_eq!(filtered.quantile(0.0).unwrap()[0], -42.0);
+    assert_eq!(filtered.quantile(1.0).unwrap()[0], 100.0);
+    let _ = filtered.merge_all().unwrap();
 }
 
 #[test]
 fn without_zeros_on_an_all_zero_position_yields_an_empty_summary() {
     let td = make_digest(std::iter::repeat_n(0.0f32, 200));
-    let filtered = td.without_zeros();
-    assert_eq!(filtered.min()[0], 0.0);
-    assert_eq!(filtered.max()[0], 0.0);
-    assert_eq!(filtered.quantile(0.5)[0], 0.0);
-    assert_eq!(filtered.analyze()[0], Distribution::Unknown);
+    let filtered = td.without_zeros().unwrap();
+    assert_eq!(filtered.min().unwrap()[0], 0.0);
+    assert_eq!(filtered.max().unwrap()[0], 0.0);
+    assert_eq!(filtered.quantile(0.5).unwrap()[0], 0.0);
+    assert_eq!(filtered.analyze().unwrap()[0], Distribution::Unknown);
 }
 
 #[test]
@@ -164,11 +167,12 @@ fn without_zeros_survives_a_snapshot_round_trip() {
         let v = (step % 7) as f32 - 3.0;
         td.update(&[v, 0.0]).unwrap();
     }
-    let filtered = td.without_zeros();
+    td.flush();
+    let filtered = td.without_zeros().unwrap();
     let bytes = filtered.to_bytes().unwrap();
     let restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
-        assert_eq!(restored.quantile(q), filtered.quantile(q), "q={q}");
+        assert_eq!(restored.quantile(q).unwrap(), filtered.quantile(q).unwrap(), "q={q}");
     }
 }
 
@@ -179,13 +183,14 @@ fn without_zeros_updates_weights_so_subsequent_merges_are_unbiased() {
         let v0 = if i < 10 { 1_000.0 } else { 0.0 };
         td.update(&[v0, 1.0]).unwrap();
     }
-    let filtered = td.without_zeros();
+    td.flush();
+    let filtered = td.without_zeros().unwrap();
     assert_eq!(filtered.total_weight(0).unwrap(), 10);
     assert_eq!(filtered.total_weight(1).unwrap(), 1_000);
 
-    let merged = filtered.merge_all();
+    let merged = filtered.merge_all().unwrap();
     assert_eq!(merged.sample_count(), 1_010);
-    assert_eq!(merged.quantile(0.5)[0], 1.0);
-    assert_eq!(merged.quantile(0.95)[0], 1.0);
-    assert_eq!(merged.quantile(0.995)[0], 1_000.0);
+    assert_eq!(merged.quantile(0.5).unwrap()[0], 1.0);
+    assert_eq!(merged.quantile(0.95).unwrap()[0], 1.0);
+    assert_eq!(merged.quantile(0.995).unwrap()[0], 1_000.0);
 }

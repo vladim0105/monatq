@@ -24,7 +24,7 @@ pub(crate) fn serve_until<T: TensorValue>(
     let port = std::env::var("MONATQ_PORT").unwrap_or_else(|_| "7777".to_string());
     let addr = format!("127.0.0.1:{port}");
 
-    let distributions = digest.analyze();
+    let distributions = digest.analyze()?;
     let shape = digest.block_shape().to_vec();
 
     let listener = TcpListener::bind(&addr).map_err(crate::Error::Io)?;
@@ -103,11 +103,10 @@ fn handle<T: TensorValue>(
             let (q_lo, q_hi) = parse_quantile_window(&q);
             let exclude_zero = parse_bool_flag(&q, "exclude_zero");
             match q.get("scope").copied() {
-                Some("tensor") => {
-                    let merged = digest.merge_all();
-                    json_digest_merged(merged, q_lo, q_hi, exclude_zero)
-                        .map(|body| ("200 OK", "application/json", body))
-                }
+                Some("tensor") => digest
+                    .merge_all()
+                    .and_then(|merged| json_digest_merged(merged, q_lo, q_hi, exclude_zero))
+                    .map(|body| ("200 OK", "application/json", body)),
                 Some("channel") => match parse_coordinates(&q)
                     .and_then(|(b, c)| channel_idx_checked(shape, b, c))
                 {
@@ -377,7 +376,7 @@ fn json_cell<T: TensorValue>(
         .unwrap_or(Distribution::Normal);
     let single = digest.merge_cells(&[idx])?;
     let filtered = if exclude_zero {
-        single.without_zeros()
+        single.without_zeros()?
     } else {
         single
     };
@@ -391,10 +390,10 @@ fn json_digest_merged<T: TensorValue>(
     exclude_zero: bool,
 ) -> crate::Result<String> {
     if exclude_zero {
-        merged = merged.without_zeros();
+        merged = merged.without_zeros()?;
     }
     let dist = merged
-        .analyze()
+        .analyze()?
         .into_iter()
         .next()
         .unwrap_or(Distribution::Unknown);
@@ -446,8 +445,9 @@ mod tests {
         digest
             .update(&(0..20).map(|value| value as f32).collect::<Vec<_>>())
             .unwrap();
+        digest.flush();
         let shape = digest.block_shape().to_vec();
-        let distributions = digest.analyze();
+        let distributions = digest.analyze().unwrap();
         handle(&server, &shape, &distributions, &digest);
         drop(server);
 

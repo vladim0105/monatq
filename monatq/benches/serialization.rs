@@ -26,6 +26,7 @@ fn make_digest() -> TensorDigest<f32> {
     for sample in data.chunks_exact(NUMEL) {
         td.update(sample).unwrap();
     }
+    td.flush();
     td
 }
 

@@ -32,15 +32,16 @@ fn elementwise_permute_moves_every_element(mut digest: TensorDigest<f32>) {
     digest.update(&second).unwrap();
 
     digest.permute(&[2, 0, 1]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[4, 2, 3]);
     assert_eq!(digest.block_shape(), &[4, 2, 3]);
     assert_eq!(digest.block_config(), BlockConfig::Elementwise);
     assert_eq!(
-        digest.quantile(0.0),
+        digest.quantile(0.0).unwrap(),
         transpose(&first, &[2, 3, 4], &[2, 0, 1])
     );
     assert_eq!(
-        digest.quantile(1.0),
+        digest.quantile(1.0).unwrap(),
         transpose(&second, &[2, 3, 4], &[2, 0, 1])
     );
 
@@ -49,7 +50,7 @@ fn elementwise_permute_moves_every_element(mut digest: TensorDigest<f32>) {
     digest.update(&third).unwrap();
     digest.flush();
     assert_eq!(digest.total_weight(5).unwrap(), 3);
-    assert_eq!(digest.quantile(0.0), third);
+    assert_eq!(digest.quantile(0.0).unwrap(), third);
 }
 
 #[test]
@@ -61,11 +62,14 @@ fn negative_axes_and_round_trip(mut digest: TensorDigest<f32>) {
     let sample: Vec<f32> = (0..6).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     digest.permute(&[-1, -2]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[3, 2]);
-    assert_eq!(digest.quantile(1.0), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
     digest.permute(&[1, 0]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[2, 3]);
-    assert_eq!(digest.quantile(1.0), sample);
+    digest.flush();
+    assert_eq!(digest.quantile(1.0).unwrap(), sample);
 }
 
 #[test]
@@ -77,8 +81,9 @@ fn blocks_follow_their_axis(mut digest: TensorDigest<f32>) {
     // Rows of [2, 8] pooled in groups of four along axis 1: blocks [[0..4), [4..8)] / [[8..12), [12..16)].
     let sample: Vec<f32> = (0..16).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
+    digest.flush();
     assert_eq!(digest.block_shape(), &[2, 2]);
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0, 11.0, 15.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0, 11.0, 15.0]);
 
     digest.permute(&[1, 0]).unwrap();
     assert_eq!(digest.shape(), &[8, 2]);
@@ -88,8 +93,8 @@ fn blocks_follow_their_axis(mut digest: TensorDigest<f32>) {
         BlockConfig::Size { size: 4, axis: 0 }
     );
     // Block (row, group) moved to (group, row).
-    assert_eq!(digest.quantile(1.0), vec![3.0, 11.0, 7.0, 15.0]);
-    assert_eq!(digest.quantile(0.0), vec![0.0, 8.0, 4.0, 12.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 11.0, 7.0, 15.0]);
+    assert_eq!(digest.quantile(0.0).unwrap(), vec![0.0, 8.0, 4.0, 12.0]);
 
     // The next sample uses the permuted layout and lands in the matching blocks.
     let next = transpose(
@@ -100,7 +105,7 @@ fn blocks_follow_their_axis(mut digest: TensorDigest<f32>) {
     digest.update(&next).unwrap();
     digest.flush();
     assert_eq!(digest.total_weight(0).unwrap(), 8);
-    assert_eq!(digest.quantile(1.0), vec![103.0, 111.0, 107.0, 115.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![103.0, 111.0, 107.0, 115.0]);
 }
 
 #[test]
@@ -114,10 +119,11 @@ fn pending_rows_move_with_elements_when_blocks_do_not(mut digest: TensorDigest<f
     let sample: Vec<f32> = (0..8).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     digest.permute(&[1, 0]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[4, 2]);
     assert_eq!(digest.block_shape(), &[1, 2]);
-    assert_eq!(digest.quantile(0.0), vec![0.0, 4.0]);
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0]);
+    assert_eq!(digest.quantile(0.0).unwrap(), vec![0.0, 4.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0]);
 }
 
 #[test]
@@ -143,7 +149,8 @@ fn invalid_axes_leave_the_digest_unchanged(mut digest: TensorDigest<f32>) {
         assert!(!error.is_incompatible_layout());
     }
     assert_eq!(digest.shape(), &[2, 3]);
-    assert_eq!(digest.quantile(1.0), sample);
+    digest.flush();
+    assert_eq!(digest.quantile(1.0).unwrap(), sample);
 }
 
 #[test]
@@ -156,7 +163,8 @@ fn scalar_and_empty_digests_permute() {
     let mut scalar = TensorDigest::<f32>::new(&[]);
     scalar.update(&[7.0]).unwrap();
     scalar.permute(&[]).unwrap();
-    assert_eq!(scalar.quantile(0.5), vec![7.0]);
+    scalar.flush();
+    assert_eq!(scalar.quantile(0.5).unwrap(), vec![7.0]);
     assert!(scalar.permute(&[0]).is_err());
 
     let mut empty = TensorDigest::<f32>::new(&[0, 4]);
@@ -172,14 +180,15 @@ fn permuted_digests_survive_a_snapshot() {
         .update(&(0..16).map(|value| value as f32).collect::<Vec<_>>())
         .unwrap();
     digest.permute(&[1, 0]).unwrap();
-    let expected = digest.quantile(0.5);
+    digest.flush();
+    let expected = digest.quantile(0.5).unwrap();
     let restored = TensorDigest::<f32>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.shape(), &[8, 2]);
     assert_eq!(
         restored.block_config(),
         BlockConfig::Count { count: 2, axis: 0 }
     );
-    assert_eq!(restored.quantile(0.5), expected);
+    assert_eq!(restored.quantile(0.5).unwrap(), expected);
 }
 
 /// A permuted digest must match a fresh digest built in the permuted layout and fed the
@@ -225,6 +234,8 @@ fn matches_fresh_digest(make: impl Fn(&[usize], BlockConfig) -> TensorDigest<f32
                 .unwrap();
         }
 
+        permuted.flush();
+        fresh.flush();
         assert_eq!(permuted.shape(), fresh.shape(), "{shape:?} {axes:?}");
         assert_eq!(
             permuted.block_shape(),
@@ -233,8 +244,8 @@ fn matches_fresh_digest(make: impl Fn(&[usize], BlockConfig) -> TensorDigest<f32
         );
         for q in [0.0, 0.1, 0.5, 0.9, 1.0] {
             assert_eq!(
-                permuted.quantile(q),
-                fresh.quantile(q),
+                permuted.quantile(q).unwrap(),
+                fresh.quantile(q).unwrap(),
                 "{shape:?} {axes:?} q={q}"
             );
         }

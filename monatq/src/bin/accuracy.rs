@@ -101,7 +101,7 @@ fn warm_digest_paths() {
             .expect("warmup update");
     }
     digest.flush();
-    std::hint::black_box(digest.quantile(0.5));
+    std::hint::black_box(digest.quantile(0.5).unwrap());
 }
 
 #[derive(Debug)]
@@ -157,7 +157,7 @@ fn measure(data: &[f32], numel: usize, quantiles: &[f32]) -> Accuracy {
     digest.flush();
     let heap = finish_heap_measurement(baseline);
 
-    let estimates = digest.quantiles(quantiles);
+    let estimates = digest.quantiles(quantiles).unwrap();
     let mut sum = 0.0;
     let mut max = 0.0f64;
     let mut worst_quantile = 0.0;
@@ -248,11 +248,11 @@ fn measure_merge(
     digest.flush();
 
     let baseline = begin_heap_measurement();
-    let merged = digest.merge_all();
+    let merged = digest.merge_all()?;
     let heap = finish_heap_measurement(baseline);
     drop(digest);
 
-    let estimates = merged.quantiles(quantiles);
+    let estimates = merged.quantiles(quantiles)?;
     let mut sum = 0.0;
     let mut max = 0.0f64;
     let mut worst_quantile = 0.0;

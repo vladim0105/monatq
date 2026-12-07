@@ -11,6 +11,7 @@ use std::time::Duration;
 /// gives Python callers ordinary, catchable exceptions instead.
 fn to_py_err(error: monatq::Error) -> PyErr {
     match error {
+        monatq::Error::Unflushed { .. } => PyRuntimeError::new_err(error.to_string()),
         monatq::Error::IndexOutOfBounds { .. } => PyIndexError::new_err(error.to_string()),
         monatq::Error::ShapeMismatch { .. }
         | monatq::Error::InvalidInput { .. }
@@ -195,16 +196,19 @@ impl Inner {
     fn flush(&mut self) {
         dispatch!(self, d => d.flush())
     }
-    fn quantile(&self, q: f32) -> Vec<f32> {
+    fn is_flushed(&self) -> bool {
+        dispatch!(self, d => d.is_flushed())
+    }
+    fn quantile(&self, q: f32) -> monatq::Result<Vec<f32>> {
         dispatch!(self, d => d.quantile(q))
     }
-    fn quantiles(&self, qs: &[f32]) -> Vec<Vec<f32>> {
+    fn quantiles(&self, qs: &[f32]) -> monatq::Result<Vec<Vec<f32>>> {
         dispatch!(self, d => d.quantiles(qs))
     }
     fn cell_quantiles(&self, idx: usize, qs: &[f32]) -> monatq::Result<Vec<f32>> {
         dispatch!(self, d => d.cell_quantiles(idx, qs))
     }
-    fn abs_quantile(&self, q: f32) -> Vec<f32> {
+    fn abs_quantile(&self, q: f32) -> monatq::Result<Vec<f32>> {
         dispatch!(self, d => d.abs_quantile(q))
     }
     fn cell_abs_quantile(&self, idx: usize, q: f32) -> monatq::Result<f32> {
@@ -219,7 +223,7 @@ impl Inner {
     ) -> monatq::Result<Vec<f32>> {
         dispatch!(self, d => d.quantization_mse(scales, zero_points, qmin, qmax))
     }
-    fn analyze(&self) -> Vec<monatq::Distribution> {
+    fn analyze(&self) -> monatq::Result<Vec<monatq::Distribution>> {
         dispatch!(self, d => d.analyze())
     }
     fn merge(&mut self, other: &Self) -> PyResult<()> {
@@ -295,11 +299,11 @@ impl Inner {
     fn merge_channels(&self, channel_indices: &[usize]) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.merge_channels(channel_indices)?))
     }
-    fn merge_all(&self) -> Self {
-        dispatch_rewrap!(self, d => d.merge_all())
+    fn merge_all(&self) -> monatq::Result<Self> {
+        Ok(dispatch_rewrap!(self, d => d.merge_all()?))
     }
-    fn without_zeros(&self) -> Self {
-        dispatch_rewrap!(self, d => d.without_zeros())
+    fn without_zeros(&self) -> monatq::Result<Self> {
+        Ok(dispatch_rewrap!(self, d => d.without_zeros()?))
     }
     fn save(&self, path: &str) -> monatq::Result<()> {
         dispatch!(self, d => d.save(path))
@@ -557,24 +561,29 @@ impl PyTensorDigest {
         self.inner.update(py, data)
     }
 
+    #[getter]
+    fn is_flushed(&self) -> bool {
+        self.inner.is_flushed()
+    }
+
     fn flush(&mut self) {
         self.inner.flush()
     }
 
-    fn quantile(&self, q: f32) -> Vec<f32> {
-        self.inner.quantile(q)
+    fn quantile(&self, q: f32) -> PyResult<Vec<f32>> {
+        self.inner.quantile(q).map_err(to_py_err)
     }
 
-    fn quantiles(&self, qs: Vec<f32>) -> Vec<Vec<f32>> {
-        self.inner.quantiles(&qs)
+    fn quantiles(&self, qs: Vec<f32>) -> PyResult<Vec<Vec<f32>>> {
+        self.inner.quantiles(&qs).map_err(to_py_err)
     }
 
     fn cell_quantiles(&self, idx: usize, qs: Vec<f32>) -> PyResult<Vec<f32>> {
         self.inner.cell_quantiles(idx, &qs).map_err(to_py_err)
     }
 
-    fn abs_quantile(&self, q: f32) -> Vec<f32> {
-        self.inner.abs_quantile(q)
+    fn abs_quantile(&self, q: f32) -> PyResult<Vec<f32>> {
+        self.inner.abs_quantile(q).map_err(to_py_err)
     }
 
     fn cell_abs_quantile(&self, idx: usize, q: f32) -> PyResult<f32> {
@@ -593,12 +602,14 @@ impl PyTensorDigest {
             .map_err(to_py_err)
     }
 
-    fn analyze(&self) -> Vec<String> {
-        self.inner
+    fn analyze(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .inner
             .analyze()
+            .map_err(to_py_err)?
             .iter()
             .map(|d| d.to_string())
-            .collect()
+            .collect())
     }
 
     /// Merge another digest of the same dtype and element count into `self`.
@@ -669,20 +680,20 @@ impl PyTensorDigest {
         })
     }
 
-    fn merge_all(&self) -> PyTensorDigest {
-        PyTensorDigest {
-            inner: self.inner.merge_all(),
-        }
+    fn merge_all(&self) -> PyResult<PyTensorDigest> {
+        Ok(PyTensorDigest {
+            inner: self.inner.merge_all().map_err(to_py_err)?,
+        })
     }
 
     /// Copy of this digest with values at zero removed.
     ///
     /// Quantiles of the result describe the nonzero subpopulation; `count` is unchanged and
     /// no longer matches it.
-    fn without_zeros(&self) -> PyTensorDigest {
-        PyTensorDigest {
-            inner: self.inner.without_zeros(),
-        }
+    fn without_zeros(&self) -> PyResult<PyTensorDigest> {
+        Ok(PyTensorDigest {
+            inner: self.inner.without_zeros().map_err(to_py_err)?,
+        })
     }
 
     fn save(&self, path: &str) -> PyResult<()> {

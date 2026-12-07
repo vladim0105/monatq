@@ -78,6 +78,7 @@ fn main() -> monatq::Result<()> {
         td.update(&frame).unwrap();
     }
 
+    td.flush();
     eprintln!("fed {n_samples} samples  shape {shape:?}");
     td.visualize()
 }

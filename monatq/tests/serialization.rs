@@ -5,6 +5,7 @@ fn make_f32_digest() -> TensorDigest<f32> {
     for i in 0..500u32 {
         digest.update(&[i as f32 * 0.002]).unwrap();
     }
+    digest.flush();
     digest
 }
 
@@ -13,6 +14,7 @@ fn make_i32_digest() -> TensorDigest<i32> {
     for i in 0..50 {
         digest.update(&[i, -i]).unwrap();
     }
+    digest.flush();
     digest
 }
 
@@ -23,7 +25,7 @@ fn temp_path(name: &str) -> std::path::PathBuf {
 #[test]
 fn file_roundtrip() {
     let original = make_f32_digest();
-    let expected = original.quantiles(&[0.1, 0.5, 0.9]);
+    let expected = original.quantiles(&[0.1, 0.5, 0.9]).unwrap();
     let path = temp_path("file_roundtrip");
 
     original.save(&path).expect("save failed");
@@ -32,7 +34,7 @@ fn file_roundtrip() {
 
     assert_eq!(loaded.shape(), original.shape());
     assert_eq!(loaded.block_count(), original.block_count());
-    assert_eq!(loaded.quantiles(&[0.1, 0.5, 0.9]), expected);
+    assert_eq!(loaded.quantiles(&[0.1, 0.5, 0.9]).unwrap(), expected);
 }
 
 #[test]
@@ -41,7 +43,10 @@ fn runtime_dtype_autodetection_from_bytes() {
     let f32_bytes = f32_digest.to_bytes().expect("f32 serialization failed");
     match monatq::from_bytes(&f32_bytes).expect("f32 autodetection failed") {
         AnyTensorDigest::F32(loaded) => {
-            assert_eq!(loaded.quantile(0.5), f32_digest.quantile(0.5));
+            assert_eq!(
+                loaded.quantile(0.5).unwrap(),
+                f32_digest.quantile(0.5).unwrap()
+            );
         }
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
     }
@@ -50,7 +55,7 @@ fn runtime_dtype_autodetection_from_bytes() {
     let i32_bytes = i32_digest.to_bytes().expect("i32 serialization failed");
     match monatq::from_bytes(&i32_bytes).expect("i32 autodetection failed") {
         AnyTensorDigest::I32(loaded) => {
-            assert_eq!(loaded.quantile(0.5), i32_digest.quantile(0.5));
+            assert_eq!(loaded.quantile(0.5).unwrap(), i32_digest.quantile(0.5).unwrap());
         }
         other => panic!("expected i32 snapshot, got {}", other.dtype_name()),
     }
@@ -59,21 +64,21 @@ fn runtime_dtype_autodetection_from_bytes() {
 #[test]
 fn file_and_bytes_formats_are_cross_compatible() {
     let original = make_f32_digest();
-    let expected = original.quantile(0.5);
+    let expected = original.quantile(0.5).unwrap();
     let path = temp_path("cross_compatible");
 
     original.save(&path).expect("save failed");
     let file_bytes = std::fs::read(&path).expect("read failed");
     let loaded_from_file_bytes =
         TensorDigest::<f32>::from_bytes(&file_bytes).expect("from_bytes failed");
-    assert_eq!(loaded_from_file_bytes.quantile(0.5), expected);
+    assert_eq!(loaded_from_file_bytes.quantile(0.5).unwrap(), expected);
 
     let memory_bytes = original.to_bytes().expect("to_bytes failed");
     std::fs::write(&path, memory_bytes).expect("write failed");
     let loaded_from_memory_bytes = monatq::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
     match loaded_from_memory_bytes {
-        AnyTensorDigest::F32(loaded) => assert_eq!(loaded.quantile(0.5), expected),
+        AnyTensorDigest::F32(loaded) => assert_eq!(loaded.quantile(0.5).unwrap(), expected),
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
     }
 }
@@ -81,15 +86,15 @@ fn file_and_bytes_formats_are_cross_compatible() {
 #[test]
 fn to_bytes_includes_pending_data() {
     let mut digest = TensorDigest::<f32>::new(&[1]);
-    for value in 0..10 {
-        digest.update(&[value as f32]).unwrap();
+    for step in 0..10 {
+        digest.update(&[step as f32]).unwrap();
     }
-    assert_eq!(digest.total_weight(0).unwrap(), 10);
-
+    assert!(digest.to_bytes().unwrap_err().is_unflushed());
+    digest.flush();
     let bytes = digest.to_bytes().expect("serialization failed");
     let loaded = TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
     assert_eq!(loaded.total_weight(0).unwrap(), 10);
-    assert_eq!(loaded.quantile(0.5), digest.quantile(0.5));
+    assert_eq!(loaded.quantile(0.5).unwrap(), digest.quantile(0.5).unwrap());
 }
 
 #[test]
@@ -161,6 +166,7 @@ fn obsolete_and_wrong_version_snapshots_are_rejected() {
 fn truncated_payloads_are_rejected() {
     let mut rk = TensorDigest::<f32>::new(&[2]);
     rk.update(&[1.0, 2.0]).unwrap();
+    rk.flush();
     let bytes = rk.to_bytes().unwrap();
     let payload = zstd::decode_all(bytes.as_slice()).unwrap();
     for len in [1, payload.len() / 2, payload.len() - 1] {
@@ -207,14 +213,16 @@ where
             assert_eq!(restored.to_bytes().unwrap(), bytes);
 
             let qs = &[0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0];
-            assert_eq!(restored.quantiles(qs), original.quantiles(qs));
+            assert_eq!(restored.quantiles(qs).unwrap(), original.quantiles(qs).unwrap());
 
             for step in initial_samples..initial_samples + 270 {
                 let values = row(step);
                 original.update(&values).unwrap();
                 restored.update(&values).unwrap();
             }
-            assert_eq!(restored.quantiles(qs), original.quantiles(qs));
+            original.flush();
+            restored.flush();
+            assert_eq!(restored.quantiles(qs).unwrap(), original.quantiles(qs).unwrap());
             for index in 0..original.block_count() {
                 assert_eq!(
                     restored.total_weight(index).unwrap(),

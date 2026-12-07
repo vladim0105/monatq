@@ -58,12 +58,14 @@ fn merge_fidelity(
     for &value in &truth {
         pooled.update(&[value]).unwrap();
     }
+    digest.flush();
+    pooled.flush();
 
     let qs = (1..1_000).map(|i| i as f32 / 1_000.0).collect::<Vec<_>>();
-    let merged = digest.merge_all();
+    let merged = digest.merge_all().unwrap();
     assert_eq!(merged.sample_count(), (channels * rows) as u64);
-    assert_eq!(merged.min()[0], truth[0]);
-    assert_eq!(merged.max()[0], truth[truth.len() - 1]);
+    assert_eq!(merged.min().unwrap()[0], truth[0]);
+    assert_eq!(merged.max().unwrap()[0], truth[truth.len() - 1]);
 
     let score = |estimates: Vec<f32>| {
         let errors = qs
@@ -87,6 +89,7 @@ fn digest(values: &[f32]) -> TensorDigest<f32> {
     for &value in values {
         digest.update(&[value]).unwrap();
     }
+    digest.flush();
     digest
 }
 
@@ -97,14 +100,15 @@ fn merge_cells_unions_support_and_extrema() {
         let x = i as f32 / 5_000.0;
         digest.update(&[x, x + 1.0, -100.0 * x]).unwrap();
     }
+    digest.flush();
 
     let merged = digest.merge_cells(&[0, 1]).unwrap();
     assert_eq!(merged.sample_count(), 10_000);
-    assert_eq!(merged.min(), vec![0.0]);
-    assert_eq!(merged.max(), vec![1.9998]);
+    assert_eq!(merged.min().unwrap(), vec![0.0]);
+    assert_eq!(merged.max().unwrap(), vec![1.9998]);
     // The union of U(0,1) and U(1,2) is U(0,2).
     for (q, expected) in [(0.25, 0.5), (0.5, 1.0), (0.75, 1.5)] {
-        let estimate = merged.quantile(q)[0];
+        let estimate = merged.quantile(q).unwrap()[0];
         assert!(
             (estimate - expected).abs() < 0.02,
             "q={q}: {estimate} vs {expected}"
@@ -113,16 +117,17 @@ fn merge_cells_unions_support_and_extrema() {
 
     let single = digest.merge_cells(&[2]).unwrap();
     assert_eq!(single.sample_count(), 5_000);
-    assert!((single.quantile(0.5)[0] + 50.0).abs() < 1.0);
+    assert!((single.quantile(0.5).unwrap()[0] + 50.0).abs() < 1.0);
 }
 
 #[test]
 fn merge_cells_of_nothing_is_empty() {
     let mut digest = TensorDigest::<f32>::new(&[2]);
     digest.update(&[1.0, 2.0]).unwrap();
+    digest.flush();
     let merged = digest.merge_cells(&[]).unwrap();
     assert_eq!(merged.sample_count(), 0);
-    assert_eq!(merged.quantile(0.5), vec![0.0]);
+    assert_eq!(merged.quantile(0.5).unwrap(), vec![0.0]);
 }
 
 /// The merged distribution is checked against the *exact* pooled population with a tie-aware
@@ -268,8 +273,8 @@ fn merge_cells_tracks_only_the_selected_population() {
 
     let merged = digest.merge_cells(&[0, 2]).unwrap();
     assert_eq!(merged.sample_count(), 8_000);
-    assert_eq!(merged.min()[0], truth[0]);
-    assert_eq!(merged.max()[0], truth[truth.len() - 1]);
+    assert_eq!(merged.min().unwrap()[0], truth[0]);
+    assert_eq!(merged.max().unwrap()[0], truth[truth.len() - 1]);
 
     let qs = (1..1_000).map(|i| i as f32 / 1_000.0).collect::<Vec<_>>();
     let estimates = merged.cell_quantiles(0, &qs).unwrap();
@@ -313,11 +318,11 @@ fn merge_channels_pools_only_the_selected_channels() {
 
     let merged = digest.merge_channels(&[0, 2]).unwrap();
     assert_eq!(merged.sample_count(), 16_000);
-    assert_eq!(merged.min(), vec![-5.0]);
-    assert_eq!(merged.max(), vec![0.9995]);
+    assert_eq!(merged.min().unwrap(), vec![-5.0]);
+    assert_eq!(merged.max().unwrap(), vec![0.9995]);
     // Half the mass is the exact tie at -5.0, the rest is U(0,1).
-    assert_eq!(merged.quantile(0.25)[0], -5.0);
-    assert!((merged.quantile(0.75)[0] - 0.5).abs() < 0.05);
+    assert_eq!(merged.quantile(0.25).unwrap()[0], -5.0);
+    assert!((merged.quantile(0.75).unwrap()[0] - 0.5).abs() < 0.05);
 }
 
 #[test]
@@ -326,15 +331,17 @@ fn merged_digests_keep_accepting_updates() {
     for i in 0..1_000 {
         digest.update(&[i as f32, i as f32]).unwrap();
     }
-    let mut merged = digest.merge_all();
+    digest.flush();
+    let mut merged = digest.merge_all().unwrap();
     for _ in 0..2_000 {
         merged.update(&[2_000.0]).unwrap();
     }
+    merged.flush();
     assert_eq!(merged.sample_count(), 4_000);
-    assert_eq!(merged.max(), vec![2_000.0]);
+    assert_eq!(merged.max().unwrap(), vec![2_000.0]);
     // Half of the 4,000 observations are the appended constant.
-    assert_eq!(merged.quantile(0.75)[0], 2_000.0);
-    assert!(merged.quantile(0.25)[0] < 1_000.0);
+    assert_eq!(merged.quantile(0.75).unwrap()[0], 2_000.0);
+    assert!(merged.quantile(0.25).unwrap()[0] < 1_000.0);
 }
 
 #[test]
@@ -346,9 +353,10 @@ fn default_buffer_capacity_is_16() {
 #[test]
 fn empty_and_nan_queries_match_backend_conventions() {
     let mut digest = TensorDigest::<f32>::new(&[2]);
-    assert_eq!(digest.quantile(0.5), vec![0.0, 0.0]);
+    assert_eq!(digest.quantile(0.5).unwrap(), vec![0.0, 0.0]);
     digest.update(&[1.0, 2.0]).unwrap();
-    assert!(digest.quantile(f32::NAN).iter().all(|value| value.is_nan()));
+    digest.flush();
+    assert!(digest.quantile(f32::NAN).unwrap().iter().all(|value| value.is_nan()));
 }
 
 #[test]
@@ -358,9 +366,10 @@ fn partial_and_full_buffers_are_flushed_without_loss() {
     for i in 0..11 {
         digest.update(&[i as f32, (100 + i) as f32]).unwrap();
     }
+    digest.flush();
     assert_eq!(digest.sample_count(), 11);
-    assert_eq!(digest.min(), vec![0.0, 100.0]);
-    assert_eq!(digest.max(), vec![10.0, 110.0]);
+    assert_eq!(digest.min().unwrap(), vec![0.0, 100.0]);
+    assert_eq!(digest.max().unwrap(), vec![10.0, 110.0]);
 }
 
 #[test]
@@ -369,10 +378,10 @@ fn endpoint_queries_use_exact_extrema_after_compression() {
     values[123] = -1.0e30;
     values[1789] = 1.0e30;
     let digest = digest(&values);
-    assert_eq!(digest.quantile(-1.0)[0], -1.0e30);
-    assert_eq!(digest.quantile(0.0)[0], -1.0e30);
-    assert_eq!(digest.quantile(1.0)[0], 1.0e30);
-    assert_eq!(digest.quantile(2.0)[0], 1.0e30);
+    assert_eq!(digest.quantile(-1.0).unwrap()[0], -1.0e30);
+    assert_eq!(digest.quantile(0.0).unwrap()[0], -1.0e30);
+    assert_eq!(digest.quantile(1.0).unwrap()[0], 1.0e30);
+    assert_eq!(digest.quantile(2.0).unwrap()[0], 1.0e30);
     assert_eq!(digest.cell_min(0).unwrap(), -1.0e30);
     assert_eq!(digest.cell_max(0).unwrap(), 1.0e30);
 }
@@ -386,7 +395,7 @@ fn retained_ties_cover_their_interior_rank_interval() {
             .unwrap();
     }
     for q in [0.01, 0.2, 0.5, 0.59] {
-        assert_eq!(digest.quantile(q)[0], 7.0, "q={q}");
+        assert_eq!(digest.quantile(q).unwrap()[0], 7.0, "q={q}");
     }
 }
 
@@ -418,11 +427,11 @@ fn infinities_remain_pure_and_do_not_poison_finite_estimates() {
         };
         digest.update(&[value]).unwrap();
     }
-    assert_eq!(digest.quantile(0.0)[0], f32::NEG_INFINITY);
-    assert_eq!(digest.quantile(1.0)[0], f32::INFINITY);
-    assert_eq!(digest.quantile(0.005)[0], f32::NEG_INFINITY);
-    assert_eq!(digest.quantile(0.995)[0], f32::INFINITY);
-    assert!(digest.quantile(0.5)[0].is_finite());
+    assert_eq!(digest.quantile(0.0).unwrap()[0], f32::NEG_INFINITY);
+    assert_eq!(digest.quantile(1.0).unwrap()[0], f32::INFINITY);
+    assert_eq!(digest.quantile(0.005).unwrap()[0], f32::NEG_INFINITY);
+    assert_eq!(digest.quantile(0.995).unwrap()[0], f32::INFINITY);
+    assert!(digest.quantile(0.5).unwrap()[0].is_finite());
 }
 
 #[test]
@@ -433,10 +442,11 @@ fn signed_zero_extrema_and_ties_are_deterministic() {
             .update(&[if i % 2 == 0 { -0.0 } else { 0.0 }])
             .unwrap();
     }
-    assert!(digest.quantile(0.0)[0].is_sign_negative());
-    assert!(digest.quantile(1.0)[0].is_sign_positive());
-    assert_eq!(digest.quantile(0.5)[0], 0.0);
-    assert!(digest.quantile(0.5)[0].is_sign_negative());
+    digest.flush();
+    assert!(digest.quantile(0.0).unwrap()[0].is_sign_negative());
+    assert!(digest.quantile(1.0).unwrap()[0].is_sign_positive());
+    assert_eq!(digest.quantile(0.5).unwrap()[0], 0.0);
+    assert!(digest.quantile(0.5).unwrap()[0].is_sign_negative());
 }
 
 #[test]
@@ -446,9 +456,10 @@ fn constant_state_preserves_mass_and_value_across_many_flushes() {
     for _ in 0..10_001 {
         digest.update(&[42.25]).unwrap();
     }
+    digest.flush();
     assert_eq!(digest.sample_count(), 10_001);
     for q in [0.0, 0.001, 0.5, 0.999, 1.0] {
-        assert_eq!(digest.quantile(q)[0], 42.25);
+        assert_eq!(digest.quantile(q).unwrap()[0], 42.25);
     }
 }
 
@@ -468,10 +479,11 @@ fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
             ])
             .unwrap();
     }
+    original.flush();
     let qs = (0..=100).map(|i| i as f32 / 100.0).collect::<Vec<_>>();
-    let expected = original.quantiles(&qs);
-    let expected_min = original.min();
-    let expected_max = original.max();
+    let expected = original.quantiles(&qs).unwrap();
+    let expected_min = original.min().unwrap();
+    let expected_max = original.max().unwrap();
 
     let bytes = original.to_bytes().expect("serialization failed");
     let loaded =
@@ -480,9 +492,9 @@ fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
     assert_eq!(loaded.shape(), original.shape());
     assert_eq!(loaded.block_count(), original.block_count());
     assert_eq!(loaded.sample_count(), original.sample_count());
-    assert_eq!(loaded.quantiles(&qs), expected);
-    assert_eq!(loaded.min(), expected_min);
-    assert_eq!(loaded.max(), expected_max);
+    assert_eq!(loaded.quantiles(&qs).unwrap(), expected);
+    assert_eq!(loaded.min().unwrap(), expected_min);
+    assert_eq!(loaded.max().unwrap(), expected_max);
     // Signed zero and infinities must survive bit-exactly, not merely compare equal.
     assert!(loaded.cell_min(3).unwrap().is_sign_negative());
     assert_eq!(loaded.cell_max(4).unwrap(), f32::INFINITY);
@@ -495,19 +507,21 @@ fn snapshot_roundtrip_survives_a_file_and_keeps_accepting_updates() {
     for i in 0..1_000 {
         original.update(&[i as f32]).unwrap();
     }
+    original.flush();
     original.save(&path).expect("save failed");
     let mut loaded = TensorDigest::<f32>::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
 
-    assert_eq!(loaded.quantile(0.5), original.quantile(0.5));
+    assert_eq!(loaded.quantile(0.5).unwrap(), original.quantile(0.5).unwrap());
     for _ in 0..1_000 {
         loaded.update(&[10_000.0]).unwrap();
     }
+    loaded.flush();
     assert_eq!(loaded.sample_count(), 2_000);
-    assert_eq!(loaded.max(), vec![10_000.0]);
+    assert_eq!(loaded.max().unwrap(), vec![10_000.0]);
     // Half the observations are now the appended constant.
-    assert_eq!(loaded.quantile(0.9)[0], 10_000.0);
-    assert!(loaded.quantile(0.25)[0] < 1_000.0);
+    assert_eq!(loaded.quantile(0.9).unwrap()[0], 10_000.0);
+    assert!(loaded.quantile(0.25).unwrap()[0] < 1_000.0);
 }
 
 #[test]
@@ -517,7 +531,7 @@ fn empty_digest_roundtrips() {
     let loaded =
         TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
     assert_eq!(loaded.sample_count(), 0);
-    assert_eq!(loaded.quantile(0.5), vec![0.0; 4]);
+    assert_eq!(loaded.quantile(0.5).unwrap(), vec![0.0; 4]);
 }
 
 #[test]
@@ -526,6 +540,7 @@ fn untyped_loader_detects_rankknot_snapshot() {
     for i in 0..500 {
         original.update(&[i as f32]).unwrap();
     }
+    original.flush();
     let bytes = original.to_bytes().expect("serialization failed");
 
     let loaded = monatq::from_bytes(&bytes).expect("kernel detection failed");
@@ -539,6 +554,7 @@ fn truncated_and_empty_snapshots_are_rejected() {
     for i in 0..500 {
         original.update(&[i as f32]).unwrap();
     }
+    original.flush();
     let bytes = original.to_bytes().expect("serialization failed");
 
     for candidate in [
@@ -570,15 +586,15 @@ fn i32_tensors_are_summarised_and_report_exact_extrema() {
 
     assert_eq!(td.sample_count(), values.len() as u64);
     // Endpoints are stored, not interpolated, so they are exact.
-    assert_eq!(td.min()[0], -500.0);
-    assert_eq!(td.max()[0], 500.0);
-    assert_eq!(td.quantile(0.0)[0], -500.0);
-    assert_eq!(td.quantile(1.0)[0], 500.0);
+    assert_eq!(td.min().unwrap()[0], -500.0);
+    assert_eq!(td.max().unwrap()[0], 500.0);
+    assert_eq!(td.quantile(0.0).unwrap()[0], -500.0);
+    assert_eq!(td.quantile(1.0).unwrap()[0], 500.0);
 
     // Interior quantiles land near the true rank of a uniform integer ramp.
     let sorted: Vec<f32> = values.iter().map(|&v| v as f32).collect();
     for &q in &[0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99] {
-        let error = rank_interval_error(&sorted, td.quantile(q)[0], q);
+        let error = rank_interval_error(&sorted, td.quantile(q).unwrap()[0], q);
         assert!(error < 0.01, "q={q} rank error {error}");
     }
 }
@@ -589,10 +605,11 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
     for step in 0..200_i32 {
         td.update(&[step, step * 2, -step, 7]).unwrap();
     }
+    td.flush();
 
-    let merged = td.merge_all();
-    assert_eq!(merged.min()[0], -199.0);
-    assert_eq!(merged.max()[0], 398.0);
+    let merged = td.merge_all().unwrap();
+    assert_eq!(merged.min().unwrap()[0], -199.0);
+    assert_eq!(merged.max().unwrap()[0], 398.0);
     assert_eq!(merged.sample_count(), 800);
 
     let bytes = td.to_bytes().unwrap();
@@ -600,7 +617,7 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
     assert_eq!(restored.shape(), td.shape());
     assert_eq!(restored.sample_count(), td.sample_count());
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
-        assert_eq!(restored.quantile(q), td.quantile(q), "q={q}");
+        assert_eq!(restored.quantile(q).unwrap(), td.quantile(q).unwrap(), "q={q}");
     }
 }
 
@@ -608,6 +625,7 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
 fn an_i32_snapshot_is_not_loadable_as_f32() {
     let mut td = TensorDigest::<i32>::new(&[2]);
     td.update(&[1, 2]).unwrap();
+    td.flush();
     let bytes = td.to_bytes().unwrap();
 
     // The dtype tag is what stops this; without it the payload would decode into a digest
@@ -634,8 +652,8 @@ fn i32_values_beyond_the_f32_mantissa_lose_exactness() {
 
     let td = i32_digest(&[below, above]);
     // The extremum is stored as f32, so it reports the rounded neighbour, not `above`.
-    assert_eq!(td.max()[0], above as f32);
-    assert_eq!(td.max()[0] as i32, above - 1);
+    assert_eq!(td.max().unwrap()[0], above as f32);
+    assert_eq!(td.max().unwrap()[0] as i32, above - 1);
 }
 
 #[test]
@@ -649,9 +667,10 @@ fn nan_update_is_rejected_without_mutating_digest() {
             .expect_err("NaN input must be rejected");
         assert!(err.is_invalid_input(), "unexpected error: {err}");
         // Digest state must remain untouched by the rejected sample.
+        td.flush();
         assert_eq!(td.sample_count(), 1);
-        assert_eq!(td.min(), vec![1.0, 2.0, 3.0]);
-        assert_eq!(td.max(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(td.min().unwrap(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(td.max().unwrap(), vec![1.0, 2.0, 3.0]);
     }
 }
 
@@ -663,13 +682,14 @@ fn quantiles_single_pass_matches_scalar_quantile_calls() {
         let row: Vec<f32> = (0..128).map(|_| rng.normal()).collect();
         td.update(&row).unwrap();
     }
-    assert!(td.quantiles(&[]).is_empty());
+    td.flush();
+    assert!(td.quantiles(&[]).unwrap().is_empty());
 
     let qs = [0.99, 0.0, 0.5, 0.01, 1.0, 0.5, f32::NAN];
-    let batch = td.quantiles(&qs);
+    let batch = td.quantiles(&qs).unwrap();
     assert_eq!(batch.len(), qs.len());
     for (qi, &q) in qs.iter().enumerate() {
-        let single = td.quantile(q);
+        let single = td.quantile(q).unwrap();
         for (a, b) in batch[qi].iter().zip(&single) {
             if q.is_nan() {
                 assert!(a.is_nan() && b.is_nan());

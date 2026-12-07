@@ -18,8 +18,10 @@ fn explicit_elementwise_matches_default() {
         old.update(&row).unwrap();
         new.update(&row).unwrap();
     }
+    old.flush();
+    new.flush();
     for q in [0.0, 0.25, 0.5, 1.0] {
-        assert_eq!(old.quantile(q), new.quantile(q));
+        assert_eq!(old.quantile(q).unwrap(), new.quantile(q).unwrap());
     }
     let loaded = TensorDigest::<f32>::from_bytes(&new.to_bytes().unwrap()).unwrap();
     assert_eq!(loaded.block_config(), BlockConfig::Elementwise);
@@ -45,7 +47,7 @@ fn pools_nonlast_axis_and_partial_tail_across_updates() {
 
     assert_eq!(d.total_weight(0).unwrap(), 9);
     assert_eq!(d.total_weight(2).unwrap(), 6);
-    assert_eq!(d.quantile(0.5).len(), 8);
+    assert_eq!(d.quantile(0.5).unwrap().len(), 8);
     assert_eq!(d.cell_quantiles(2, &[0.0, 1.0]).unwrap(), vec![6.0, 1.0e9]);
     assert!(matches!(
         d.cell_quantiles(8, &[0.0]),
@@ -66,9 +68,10 @@ fn pools_nonlast_axis_and_partial_tail_across_updates() {
 fn scalar_snapshots_remain_supported() {
     let mut d = TensorDigest::<f32>::new(&[]);
     d.update(&[7.0]).unwrap();
+    d.flush();
     let restored = TensorDigest::<f32>::from_bytes(&d.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.shape(), &[]);
-    assert_eq!(restored.quantile(0.5), vec![7.0]);
+    assert_eq!(restored.quantile(0.5).unwrap(), vec![7.0]);
 }
 
 #[test]
@@ -78,7 +81,8 @@ fn zero_length_axis_is_safe() {
     assert_eq!(digest.block_shape(), &[2, 0, 3]);
     assert_eq!(digest.block_count(), 0);
     digest.update(&[]).unwrap();
-    assert!(digest.quantile(0.5).is_empty());
+    digest.flush();
+    assert!(digest.quantile(0.5).unwrap().is_empty());
     let restored = TensorDigest::<f32>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.block_shape(), &[2, 0, 3]);
 }
@@ -89,15 +93,18 @@ fn integer_blocks_pool_raw_values_and_roundtrip() {
         TensorDigest::<i32>::with_blocks(&[2, 5], BlockConfig::blocks_per_axis(2, 1)).unwrap();
     d.update(&[0, 0, 0, 1000, 5, -10, -10, -10, -10, -5])
         .unwrap();
-    assert_eq!(d.quantile(1.0), vec![0.0, 1000.0, -10.0, -5.0]);
+    d.flush();
+    assert_eq!(d.quantile(1.0).unwrap(), vec![0.0, 1000.0, -10.0, -5.0]);
     assert_eq!(d.total_weight(0).unwrap(), 3);
     assert_eq!(d.total_weight(1).unwrap(), 2);
-    let filtered = d.without_zeros();
+    let filtered = d.without_zeros().unwrap();
     assert_eq!(filtered.block_shape(), &[2, 2]);
     let mut restored = TensorDigest::<i32>::from_bytes(&d.to_bytes().unwrap()).unwrap();
     restored.update(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
     d.update(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
-    assert_eq!(restored.quantile(1.0), d.quantile(1.0));
+    restored.flush();
+    d.flush();
+    assert_eq!(restored.quantile(1.0).unwrap(), d.quantile(1.0).unwrap());
     assert_eq!(restored.total_weight(0).unwrap(), 6);
 }
 
@@ -130,12 +137,13 @@ fn zero_one_and_overlong_requested_counts_have_defined_semantics() {
     identity.update(&row).unwrap();
     one.update(&row).unwrap();
     clamped.update(&row).unwrap();
+    identity.flush();
     one.flush();
-    one.flush();
+    clamped.flush();
 
     assert_eq!(identity.block_shape(), &[2, 5]);
     assert_eq!(identity.block_config(), BlockConfig::Elementwise);
-    assert_eq!(identity.quantile(1.0), row);
+    assert_eq!(identity.quantile(1.0).unwrap(), row);
     assert_eq!(one.block_shape(), &[2, 1]);
     assert_eq!(one.total_weight(0).unwrap(), 5);
     assert_eq!(one.total_weight(1).unwrap(), 5);
@@ -144,7 +152,7 @@ fn zero_one_and_overlong_requested_counts_have_defined_semantics() {
         clamped.block_config(),
         BlockConfig::Count { count: 5, axis: 1 }
     );
-    assert_eq!(clamped.quantile(1.0), row);
+    assert_eq!(clamped.quantile(1.0).unwrap(), row);
 }
 
 #[test]
@@ -197,15 +205,16 @@ fn uneven_block_merges_preserve_weights_and_continue() {
     }
 
     blocked.flush();
+    reference.flush();
     assert_eq!(blocked.total_weight(0).unwrap(), 60);
     assert_eq!(blocked.total_weight(1).unwrap(), 40);
-    let mut merged = blocked.merge_all();
+    let mut merged = blocked.merge_all().unwrap();
     assert_eq!(merged.shape(), &[1]);
     assert_eq!(merged.block_shape(), &[1]);
     assert_eq!(merged.total_weight(0).unwrap(), 100);
     assert_eq!(
-        merged.quantiles(&[0.0, 0.5, 1.0]),
-        reference.quantiles(&[0.0, 0.5, 1.0])
+        merged.quantiles(&[0.0, 0.5, 1.0]).unwrap(),
+        reference.quantiles(&[0.0, 0.5, 1.0]).unwrap()
     );
 
     for _ in 0..25 {
@@ -215,8 +224,8 @@ fn uneven_block_merges_preserve_weights_and_continue() {
     merged.flush();
     reference.flush();
     assert_eq!(merged.total_weight(0).unwrap(), 125);
-    let merged_q = merged.quantiles(&[0.0, 0.5, 1.0]);
-    let reference_q = reference.quantiles(&[0.0, 0.5, 1.0]);
+    let merged_q = merged.quantiles(&[0.0, 0.5, 1.0]).unwrap();
+    let reference_q = reference.quantiles(&[0.0, 0.5, 1.0]).unwrap();
     assert_eq!(merged_q[0], reference_q[0]);
     assert_eq!(merged_q[2], reference_q[2]);
     assert!((merged_q[1][0] - reference_q[1][0]).abs() < 1.0);
@@ -227,9 +236,10 @@ fn channel_and_all_merges_visit_compact_blocks_once() {
     let mut digest =
         TensorDigest::<f32>::with_blocks(&[2, 5, 2], BlockConfig::blocks_per_axis(2, 1)).unwrap();
     digest.update(&sample(0)).unwrap();
+    digest.flush();
     let channel = digest.merge_channels(&[1]).unwrap();
     assert_eq!(channel.total_weight(0).unwrap(), 10);
-    let all = digest.merge_all();
+    let all = digest.merge_all().unwrap();
     assert_eq!(all.total_weight(0).unwrap(), 20);
 }
 
@@ -240,23 +250,24 @@ fn blocked_snapshot_roundtrip_preserves_layout_weights_and_queries() {
     for step in 0..13 {
         rk.update(&sample(step)).unwrap();
     }
+    rk.flush();
 
-    let rk_q = rk.quantiles(&[0.0, 0.5, 1.0]);
+    let rk_q = rk.quantiles(&[0.0, 0.5, 1.0]).unwrap();
     let mut rk2 = TensorDigest::<f32>::from_bytes(&rk.to_bytes().unwrap()).unwrap();
     assert_eq!(rk2.block_shape(), &[2, 2, 2]);
     assert_eq!(rk2.block_config(), BlockConfig::Count { count: 2, axis: 1 });
     assert_eq!(rk2.shape(), &[2, 5, 2]);
     assert_eq!(rk2.total_weight(6).unwrap(), 26);
-    assert_eq!(rk2.quantiles(&[0.0, 0.5, 1.0]), rk_q);
+    assert_eq!(rk2.quantiles(&[0.0, 0.5, 1.0]).unwrap(), rk_q);
 
     rk2.update(&sample(13)).unwrap();
     rk.update(&sample(13)).unwrap();
     rk2.flush();
-    rk2.flush();
+    rk.flush();
     assert_eq!(rk2.total_weight(0).unwrap(), 42);
     assert_eq!(
-        rk2.quantiles(&[0.0, 0.5, 1.0]),
-        rk.quantiles(&[0.0, 0.5, 1.0])
+        rk2.quantiles(&[0.0, 0.5, 1.0]).unwrap(),
+        rk.quantiles(&[0.0, 0.5, 1.0]).unwrap()
     );
 
     assert!(matches!(

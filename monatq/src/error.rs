@@ -5,11 +5,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything a public monatq call can refuse to do.
 ///
-/// Operations that cannot fail keep infallible signatures: `quantile`, `quantiles`, `cdf`,
-/// `flush`, `merge_all`, `analyze`, `without_zeros`, `numel`, and `shape` never return an error.
+/// Read-only queries and transforms require buffered rows to be flushed first via
+/// [`TensorDigest::flush`](crate::TensorDigest::flush), failing with [`Self::Unflushed`]
+/// otherwise so `&self` calls never silently clone or mutate digest state.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// A read-only query or transform was called while buffered samples were still pending.
+    #[error("digest has {pending_rows} unflushed buffered row(s); call flush() first")]
+    Unflushed {
+        /// Number of buffered tensor rows waiting to be flushed.
+        pending_rows: usize,
+    },
+
     /// A tensor sample did not match the digest's element count.
     #[error("tensor sample has {actual} elements but this digest tracks {expected}")]
     ShapeMismatch {
@@ -82,6 +90,11 @@ impl Error {
             Self::Io(error) => Some(error.kind()),
             _ => None,
         }
+    }
+
+    /// True when a read-only call was rejected because buffered rows have not been flushed.
+    pub fn is_unflushed(&self) -> bool {
+        matches!(self, Self::Unflushed { .. })
     }
 
     /// True when the offered bytes were readable but are not a usable snapshot.

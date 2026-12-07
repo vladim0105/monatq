@@ -17,7 +17,7 @@ Notable changes to `monatq` are documented in this file.
   - `TensorDigest::cdf(x)`, `TensorDigest::cell_cdf(idx, xs)`, `TensorDigest::abs_quantile(q)`, `TensorDigest::cell_abs_quantile(idx, q)`, and `TensorDigest::quantization_mse(scales, zero_points, qmin, qmax)` estimate empirical CDFs, symmetric clipping thresholds `P(|X| <= t) = q`, and per-block uniform affine quantization MSE directly from stored knots. Also exposed in Python.
   - `TensorDigest::quantile_into(q, out)` writes block quantiles directly into a caller-provided slice without allocating.
   - `TensorDigest::cell_knots(idx)` and `monatq::Knot` export a block's active weighted support `(value, count, pure)` in ascending order.
-  - All read-only query, transform, and serialization methods (`quantile`, `quantiles`, `cdf`, `abs_quantile`, `quantization_mse`, `min`, `max`, `analyze`, `coarsen`, `merge_axis`, `merge_axes`, `merge_all`, `without_zeros`, `slice`, `split`, `concat`, `to_bytes`, `save`, `visualize`) now take `&self` (zero-copy when flushed, exact even with pending buffered rows), enabling lock-free concurrent queries across threads via `Arc<TensorDigest<T>>`.
+  - All read-only query, transform, and serialization methods (`quantile`, `quantiles`, `cdf`, `abs_quantile`, `quantization_mse`, `min`, `max`, `analyze`, `coarsen`, `merge_axis`, `merge_axes`, `merge_all`, `without_zeros`, `slice`, `split`, `concat`, `to_bytes`, `save`, `visualize`) now take `&self` and require buffered rows to be flushed first via `flush()` (returning `Error::Unflushed` otherwise, `RuntimeError` in Python), enabling zero-clone lock-free concurrent queries across threads via `Arc<TensorDigest<T>>`. Added `is_flushed()`.
 
 ### Breaking changes
 

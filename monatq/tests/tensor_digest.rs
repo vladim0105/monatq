@@ -6,6 +6,7 @@ fn make_digest(values: impl IntoIterator<Item = f32>) -> TensorDigest<f32> {
     for v in values {
         td.update(&[v]).unwrap();
     }
+    td.flush();
     td
 }
 
@@ -21,7 +22,7 @@ fn samples<D: ContinuousCDF<f64, f64>>(dist: &D, n: usize) -> Vec<f32> {
 fn median_uniform() {
     let dist = Uniform::new(0.0, 1000.0).unwrap();
     let d = make_digest(samples(&dist, 5000));
-    let median = d.quantile(0.5)[0];
+    let median = d.quantile(0.5).unwrap()[0];
     let expected = dist.inverse_cdf(0.5) as f32;
     let err = (median - expected).abs();
     assert!(err < 0.5, "median {median} not near {expected}, err={err}");
@@ -36,8 +37,8 @@ fn min_max() {
     let expected_min = *values.first().unwrap();
     let expected_max = *values.last().unwrap();
     let d = make_digest(values);
-    assert_eq!(d.quantile(0.0)[0], expected_min);
-    assert_eq!(d.quantile(1.0)[0], expected_max);
+    assert_eq!(d.quantile(0.0).unwrap()[0], expected_min);
+    assert_eq!(d.quantile(1.0).unwrap()[0], expected_max);
 }
 
 #[test]
@@ -45,7 +46,7 @@ fn monotone_quantiles() {
     let dist = Normal::new(0.0, 1.0).unwrap();
     let d = make_digest(samples(&dist, 2000));
     let qs = [0.1, 0.25, 0.5, 0.75, 0.9];
-    let values: Vec<f32> = qs.iter().map(|&q| d.quantile(q)[0]).collect();
+    let values: Vec<f32> = qs.iter().map(|&q| d.quantile(q).unwrap()[0]).collect();
     for w in values.windows(2) {
         assert!(w[0] <= w[1], "quantiles not monotone: {} > {}", w[0], w[1]);
     }
@@ -54,15 +55,15 @@ fn monotone_quantiles() {
 #[test]
 fn single_element() {
     let d = make_digest([42.0]);
-    assert_eq!(d.quantile(0.0)[0], 42.0);
-    assert_eq!(d.quantile(0.5)[0], 42.0);
-    assert_eq!(d.quantile(1.0)[0], 42.0);
+    assert_eq!(d.quantile(0.0).unwrap()[0], 42.0);
+    assert_eq!(d.quantile(0.5).unwrap()[0], 42.0);
+    assert_eq!(d.quantile(1.0).unwrap()[0], 42.0);
 }
 
 #[test]
 fn all_same_value() {
     let d = make_digest(std::iter::repeat_n(7.0f32, 200));
-    assert_eq!(d.quantile(0.5)[0], 7.0);
+    assert_eq!(d.quantile(0.5).unwrap()[0], 7.0);
 }
 
 #[test]
@@ -74,7 +75,7 @@ fn tail_accuracy() {
     let d = make_digest(samples(&dist, 10000));
     for &q in &[0.01f64, 0.05, 0.95, 0.99] {
         let expected = dist.inverse_cdf(q) as f32;
-        let got = d.quantile(q as f32)[0];
+        let got = d.quantile(q as f32).unwrap()[0];
         let err = (got - expected).abs();
         assert!(
             err < 0.15,
@@ -88,10 +89,10 @@ fn spanning_zero() {
     // Uniform(-500, 500): median should be near 0, q<0.5 negative, q>0.5 positive.
     let dist = Uniform::new(-500.0, 500.0).unwrap();
     let d = make_digest(samples(&dist, 5000));
-    let median = d.quantile(0.5)[0];
+    let median = d.quantile(0.5).unwrap()[0];
     assert!(median.abs() < 0.5, "median {median} not near 0");
-    let q25 = d.quantile(0.25)[0];
-    let q75 = d.quantile(0.75)[0];
+    let q25 = d.quantile(0.25).unwrap()[0];
+    let q75 = d.quantile(0.75).unwrap()[0];
     assert!(q25 < 0.0, "q=0.25 should be negative");
     assert!(q75 > 0.0, "q=0.75 should be positive");
     assert!(
@@ -109,11 +110,11 @@ fn negative_values() {
     let expected_min = *values.first().unwrap();
     let d = make_digest(values);
     // Median should be near -500.
-    let median = d.quantile(0.5)[0];
+    let median = d.quantile(0.5).unwrap()[0];
     let err = (median - (-500.0f32)).abs();
     assert!(err < 0.5, "median {median} not near -500, err={err}");
     // Min is always an exact singleton.
-    assert_eq!(d.quantile(0.0)[0], expected_min);
+    assert_eq!(d.quantile(0.0).unwrap()[0], expected_min);
 }
 
 #[test]
@@ -121,7 +122,7 @@ fn triggers_compress() {
     // 1500 samples with buffer_capacity=200 forces 7 buffer flushes before quantile.
     let dist = Uniform::new(0.0, 600.0).unwrap();
     let d = make_digest(samples(&dist, 1500));
-    let median = d.quantile(0.5)[0];
+    let median = d.quantile(0.5).unwrap()[0];
     let expected = dist.inverse_cdf(0.5) as f32;
     let err = (median - expected).abs();
     assert!(err < 1.0, "median {median} not near {expected}, err={err}");
@@ -134,7 +135,7 @@ fn quantile_accuracy_normal() {
     let d = make_digest(samples(&dist, 10000));
     for &q in &[0.1f64, 0.25, 0.5, 0.75, 0.9] {
         let expected = dist.inverse_cdf(q) as f32;
-        let got = d.quantile(q as f32)[0];
+        let got = d.quantile(q as f32).unwrap()[0];
         let err = (got - expected).abs();
         assert!(
             err < 0.02,
@@ -149,9 +150,9 @@ fn quantiles_consistent() {
     let dist = Normal::new(0.0, 1.0).unwrap();
     let d = make_digest(samples(&dist, 2000));
     let qs = [0.25f32, 0.5, 0.75];
-    let batch = d.quantiles(&qs);
+    let batch = d.quantiles(&qs).unwrap();
     for (i, &q) in qs.iter().enumerate() {
-        let single = d.quantile(q)[0];
+        let single = d.quantile(q).unwrap()[0];
         assert_eq!(
             batch[i][0], single,
             "quantiles()[{i}] != quantile({q}): {} vs {}",
@@ -175,7 +176,7 @@ fn cell_quantiles_consistent() {
     td.flush();
     let cell = td.cell_quantiles(2, &qs).unwrap();
     for (i, &q) in qs.iter().enumerate() {
-        let expected = td.quantile(q)[2];
+        let expected = td.quantile(q).unwrap()[2];
         assert_eq!(
             cell[i], expected,
             "cell_quantiles(2, {q}) = {} but quantile({q})[2] = {}",
@@ -196,11 +197,13 @@ fn merge_cells_combines_selected_distributions() {
         expected.update(&[v]).unwrap();
         expected.update(&[-v]).unwrap();
     }
+    td.flush();
+    expected.flush();
 
     let merged = td.merge_cells(&[0, 2]).unwrap();
     for &q in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
-        let got = merged.quantile(q)[0];
-        let want = expected.quantile(q)[0];
+        let got = merged.quantile(q).unwrap()[0];
+        let want = expected.quantile(q).unwrap()[0];
         let err = (got - want).abs();
         assert!(
             err < 0.055,
@@ -213,11 +216,12 @@ fn merge_cells_combines_selected_distributions() {
 fn merge_cells_empty_selection_returns_empty_digest() {
     let mut td = TensorDigest::<f32>::new(&[2]);
     td.update(&[1.0, 2.0]).unwrap();
+    td.flush();
 
     let merged = td.merge_cells(&[]).unwrap();
     assert_eq!(merged.shape(), &[1]);
     assert_eq!(merged.block_count(), 1);
-    assert_eq!(merged.quantile(0.5)[0], 0.0);
+    assert_eq!(merged.quantile(0.5).unwrap()[0], 0.0);
 }
 
 #[test]
@@ -241,8 +245,8 @@ fn merge_cells_all_tensor_elements_matches_expected_for_large_tensor() {
     let merged = td.merge_cells(&indices).unwrap();
 
     for &q in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
-        let got = merged.quantile(q)[0];
-        let want = expected.quantile(q)[0];
+        let got = merged.quantile(q).unwrap()[0];
+        let want = expected.quantile(q).unwrap()[0];
         let err = (got - want).abs();
         assert!(
             err < 0.5,
@@ -280,6 +284,7 @@ fn update_wrong_length_is_rejected_without_touching_the_digest() {
 fn out_of_bounds_positions_are_rejected() {
     let mut td = TensorDigest::<f32>::new(&[2]);
     td.update(&[1.0f32, 2.0]).unwrap();
+    td.flush();
 
     for error in [
         td.total_weight(2).unwrap_err(),
@@ -297,8 +302,8 @@ fn out_of_bounds_positions_are_rejected() {
 fn flush_idempotent() {
     let dist = Normal::new(0.0, 1.0).unwrap();
     let d = make_digest(samples(&dist, 2000));
-    let first = d.quantile(0.5)[0];
-    let second = d.quantile(0.5)[0];
+    let first = d.quantile(0.5).unwrap()[0];
+    let second = d.quantile(0.5).unwrap()[0];
     assert_eq!(first, second, "quantile(0.5) changed between calls");
 }
 
@@ -315,8 +320,9 @@ fn multi_dim_shape() {
         let row: Vec<f32> = (0..6).map(|i| chunk[i % chunk.len()]).collect();
         td.update(&row).unwrap();
     }
+    td.flush();
 
-    let medians = td.quantile(0.5);
+    let medians = td.quantile(0.5).unwrap();
     for (i, &m) in medians.iter().enumerate() {
         assert!(m.abs() < 0.5, "element {i} median {m} not near 0");
     }
@@ -342,10 +348,11 @@ fn i32_quantile_accuracy() {
     for i in 1..=1000_i32 {
         d.update(&[i]).unwrap();
     }
-    let q50 = d.quantile(0.5)[0];
+    d.flush();
+    let q50 = d.quantile(0.5).unwrap()[0];
     assert!((q50 - 500.0).abs() < 2.0, "i32 median {q50} not near 500");
-    let q10 = d.quantile(0.1)[0];
+    let q10 = d.quantile(0.1).unwrap()[0];
     assert!((q10 - 100.0).abs() < 2.0, "i32 q10 {q10} not near 100");
-    let q90 = d.quantile(0.9)[0];
+    let q90 = d.quantile(0.9).unwrap()[0];
     assert!((q90 - 900.0).abs() < 2.0, "i32 q90 {q90} not near 900");
 }

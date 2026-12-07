@@ -14,11 +14,12 @@ fn elementwise_reshape_keeps_observations(mut digest: TensorDigest<f32>) {
     let sample = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     digest.update(&sample).unwrap();
     digest.reshape(&[3, 2]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[3, 2]);
     assert_eq!(digest.block_shape(), &[3, 2]);
     assert_eq!(digest.block_config(), BlockConfig::Elementwise);
-    assert_eq!(digest.quantile(0.0), sample);
-    assert_eq!(digest.quantile(1.0), sample);
+    assert_eq!(digest.quantile(0.0).unwrap(), sample);
+    assert_eq!(digest.quantile(1.0).unwrap(), sample);
 
     let error = digest.reshape(&[4]).unwrap_err();
     assert_eq!(
@@ -27,14 +28,15 @@ fn elementwise_reshape_keeps_observations(mut digest: TensorDigest<f32>) {
     );
     assert!(error.is_incompatible_layout());
     assert_eq!(digest.shape(), &[3, 2]);
-    assert_eq!(digest.quantile(1.0), sample);
+    assert_eq!(digest.quantile(1.0).unwrap(), sample);
 
     digest.remap(&[6], BlockConfig::Elementwise).unwrap();
     assert_eq!(digest.shape(), &[6]);
     digest.update(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
-    assert_eq!(digest.quantile(0.0), sample);
+    digest.flush();
+    assert_eq!(digest.quantile(0.0).unwrap(), sample);
     assert_eq!(
-        digest.quantile(1.0),
+        digest.quantile(1.0).unwrap(),
         vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
     );
     assert!(digest.update(&[1.0, 2.0]).is_err());
@@ -55,11 +57,12 @@ fn compatible_blocks_keep_their_pools(mut digest: TensorDigest<f32>) {
     assert_eq!(digest.block_shape(), &[2, 2]);
 
     digest.reshape(&[4, 4]).unwrap();
+    digest.flush();
     assert_eq!(digest.shape(), &[4, 4]);
     assert_eq!(digest.block_shape(), &[4, 1]);
     assert_eq!(digest.block_config(), BlockConfig::block_size(4, 1));
-    assert_eq!(digest.quantile(0.0), vec![0.0, 4.0, 8.0, 12.0]);
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0, 11.0, 15.0]);
+    assert_eq!(digest.quantile(0.0).unwrap(), vec![0.0, 4.0, 8.0, 12.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0, 11.0, 15.0]);
 
     let split = digest.reshape(&[8, 2]).unwrap_err();
     assert_eq!(
@@ -68,7 +71,7 @@ fn compatible_blocks_keep_their_pools(mut digest: TensorDigest<f32>) {
     );
     assert_eq!(digest.shape(), &[4, 4]);
     assert_eq!(digest.block_shape(), &[4, 1]);
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0, 11.0, 15.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0, 11.0, 15.0]);
 
     digest
         .remap(&[16], BlockConfig::block_size(4, 0))
@@ -79,7 +82,7 @@ fn compatible_blocks_keep_their_pools(mut digest: TensorDigest<f32>) {
         digest.block_config(),
         BlockConfig::Size { size: 4, axis: 0 }
     );
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0, 11.0, 15.0]);
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0, 11.0, 15.0]);
 }
 
 #[test]
@@ -102,7 +105,8 @@ fn missing_axis_stays_invalid_config(mut digest: TensorDigest<f32>) {
     assert!(!error.is_incompatible_layout());
     assert_eq!(digest.shape(), &[2, 8]);
     assert_eq!(digest.block_shape(), &[2, 2]);
-    assert_eq!(digest.quantile(1.0), vec![3.0, 7.0, 11.0, 15.0]);
+    digest.flush();
+    assert_eq!(digest.quantile(1.0).unwrap(), vec![3.0, 7.0, 11.0, 15.0]);
 }
 
 #[test]
@@ -122,7 +126,8 @@ fn merging_separate_blocks_is_rejected(mut digest: TensorDigest<f32>) {
     );
     assert_eq!(digest.shape(), &[8]);
     assert_eq!(digest.block_count(), 8);
-    assert_eq!(digest.quantile(1.0), sample);
+    digest.flush();
+    assert_eq!(digest.quantile(1.0).unwrap(), sample);
 }
 
 #[test]
@@ -158,14 +163,16 @@ fn scalar_and_empty_shapes_reshape() {
     let mut scalar = TensorDigest::<f32>::with_config(&[], RankKnotConfig { buffer_capacity: 4 });
     scalar.update(&[7.0]).unwrap();
     scalar.reshape(&[1, 1]).unwrap();
+    scalar.flush();
     assert_eq!(scalar.shape(), &[1, 1]);
     assert_eq!(scalar.numel(), 1);
-    assert_eq!(scalar.quantile(0.5), vec![7.0]);
+    assert_eq!(scalar.quantile(0.5).unwrap(), vec![7.0]);
 
     let mut empty = TensorDigest::<f32>::new(&[0, 4]);
     empty.update(&[]).unwrap();
     empty.reshape(&[2, 0, 3]).unwrap();
+    empty.flush();
     assert_eq!(empty.shape(), &[2, 0, 3]);
     assert_eq!(empty.block_count(), 0);
-    assert!(empty.quantile(0.5).is_empty());
+    assert!(empty.quantile(0.5).unwrap().is_empty());
 }

@@ -10,12 +10,13 @@ fn fixed_size_groups() {
     let values: Vec<f32> = (0..20).map(|x| x as f32).collect();
     d.update(&values).unwrap();
     d.update(&values).unwrap();
+    d.flush();
     assert_eq!(
-        d.quantile(0.0),
+        d.quantile(0.0).unwrap(),
         vec![0., 1., 4., 5., 8., 9., 10., 11., 14., 15., 18., 19.]
     );
     assert_eq!(
-        d.quantile(1.0),
+        d.quantile(1.0).unwrap(),
         vec![2., 3., 6., 7., 8., 9., 12., 13., 16., 17., 18., 19.]
     );
     for i in 0..12 {

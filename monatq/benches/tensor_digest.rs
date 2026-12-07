@@ -81,7 +81,7 @@ fn query_64x64_p99(bencher: divan::Bencher) {
             digest
         })
         .bench_values(|digest| {
-            let result = digest.quantile(0.99);
+            let result = digest.quantile(0.99).unwrap();
             black_box((digest, result))
         });
 }
