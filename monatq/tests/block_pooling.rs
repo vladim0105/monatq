@@ -92,7 +92,7 @@ fn integer_blocks_pool_raw_values_and_roundtrip() {
     assert_eq!(d.quantile(1.0), vec![0.0, 1000.0, -10.0, -5.0]);
     assert_eq!(d.total_weight(0).unwrap(), 3);
     assert_eq!(d.total_weight(1).unwrap(), 2);
-    let filtered = d.without_zeros().unwrap();
+    let filtered = d.without_zeros();
     assert_eq!(filtered.block_shape(), &[2, 2]);
     let mut restored = TensorDigest::<i32>::from_bytes(&d.to_bytes().unwrap()).unwrap();
     restored.update(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
@@ -199,7 +199,7 @@ fn uneven_block_merges_preserve_weights_and_continue() {
     blocked.flush();
     assert_eq!(blocked.total_weight(0).unwrap(), 60);
     assert_eq!(blocked.total_weight(1).unwrap(), 40);
-    let mut merged = blocked.merge_all().unwrap();
+    let mut merged = blocked.merge_all();
     assert_eq!(merged.shape(), &[1]);
     assert_eq!(merged.block_shape(), &[1]);
     assert_eq!(merged.total_weight(0).unwrap(), 100);
@@ -229,7 +229,7 @@ fn channel_and_all_merges_visit_compact_blocks_once() {
     digest.update(&sample(0)).unwrap();
     let channel = digest.merge_channels(&[1]).unwrap();
     assert_eq!(channel.total_weight(0).unwrap(), 10);
-    let all = digest.merge_all().unwrap();
+    let all = digest.merge_all();
     assert_eq!(all.total_weight(0).unwrap(), 20);
 }
 
@@ -261,6 +261,6 @@ fn blocked_snapshot_roundtrip_preserves_layout_weights_and_queries() {
 
     assert!(matches!(
         monatq::from_bytes(&rk.to_bytes().unwrap()).unwrap(),
-        monatq::AnyTensorDigest::RankKnotF32(_)
+        monatq::AnyTensorDigest::F32(_)
     ));
 }

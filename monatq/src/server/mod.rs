@@ -4,29 +4,27 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::TensorDigest;
 use crate::distribution::Distribution;
-use crate::kernels::rankknot::RankKnotStorage;
 use crate::tensor_value::TensorValue;
 
 static HTML: &str = include_str!("frontend.html");
 
 /// Start a blocking HTTP visualizer on `127.0.0.1:{MONATQ_PORT}` (default 7777).
 /// Calls `analyze()` internally before serving.
-pub(crate) fn serve<T: TensorValue>(digest: &mut RankKnotStorage<T>) -> crate::Result<()> {
+pub(crate) fn serve<T: TensorValue>(digest: &mut TensorDigest<T>) -> crate::Result<()> {
     let stop = AtomicBool::new(false);
     serve_until(digest, &stop)
 }
 
 pub(crate) fn serve_until<T: TensorValue>(
-    digest: &mut RankKnotStorage<T>,
+    digest: &mut TensorDigest<T>,
     stop: &AtomicBool,
 ) -> crate::Result<()> {
     let port = std::env::var("MONATQ_PORT").unwrap_or_else(|_| "7777".to_string());
     let addr = format!("127.0.0.1:{port}");
 
-    // Fail before binding the port if this kernel cannot analyse: reporting `Unsupported`
-    // immediately is far better than serving a window that errors on every request.
-    let distributions = digest.analyze()?;
+    let distributions = digest.analyze();
     let shape = digest.block_shape().to_vec();
 
     let listener = TcpListener::bind(&addr).map_err(crate::Error::Io)?;
@@ -52,7 +50,7 @@ fn handle<T: TensorValue>(
     stream: &std::net::TcpStream,
     shape: &[usize],
     distributions: &[Distribution],
-    digest: &mut RankKnotStorage<T>,
+    digest: &mut TensorDigest<T>,
 ) {
     let (method, path, query, body_bytes) = match parse_http_request(stream) {
         Some(r) => r,
@@ -105,10 +103,11 @@ fn handle<T: TensorValue>(
             let (q_lo, q_hi) = parse_quantile_window(&q);
             let exclude_zero = parse_bool_flag(&q, "exclude_zero");
             match q.get("scope").copied() {
-                Some("tensor") => digest
-                    .merge_all()
-                    .and_then(|merged| json_digest_merged(merged, q_lo, q_hi, exclude_zero))
-                    .map(|body| ("200 OK", "application/json", body)),
+                Some("tensor") => {
+                    let merged = digest.merge_all();
+                    json_digest_merged(merged, q_lo, q_hi, exclude_zero)
+                        .map(|body| ("200 OK", "application/json", body))
+                }
                 Some("channel") => match parse_coordinates(&q)
                     .and_then(|(b, c)| channel_idx_checked(shape, b, c))
                 {
@@ -332,7 +331,7 @@ fn json_escape(text: &str) -> String {
 }
 
 fn json_digest_cell<T: TensorValue>(
-    digest: &mut RankKnotStorage<T>,
+    digest: &mut TensorDigest<T>,
     dist: Distribution,
     label: &str,
     q_lo: f32,
@@ -365,7 +364,7 @@ fn json_digest_cell<T: TensorValue>(
 }
 
 fn json_cell<T: TensorValue>(
-    digest: &mut RankKnotStorage<T>,
+    digest: &mut TensorDigest<T>,
     distributions: &[Distribution],
     idx: usize,
     q_lo: f32,
@@ -386,7 +385,7 @@ fn json_cell<T: TensorValue>(
 }
 
 fn json_digest_merged<T: TensorValue>(
-    mut merged: RankKnotStorage<T>,
+    mut merged: TensorDigest<T>,
     q_lo: f32,
     q_hi: f32,
     exclude_zero: bool,
@@ -395,7 +394,7 @@ fn json_digest_merged<T: TensorValue>(
         merged = merged.without_zeros();
     }
     let dist = merged
-        .analyze()?
+        .analyze()
         .into_iter()
         .next()
         .unwrap_or(Distribution::Unknown);
@@ -417,7 +416,7 @@ mod tests {
         client.write_all(request.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let mut digest = RankKnotStorage::<f32>::with_layout(
+        let mut digest = TensorDigest::<f32>::with_layout(
             crate::block::BlockLayout::default_for(shape),
             crate::RankKnotConfig::default(),
         );
@@ -443,12 +442,12 @@ mod tests {
             crate::block::BlockLayout::new(&[2, 5, 2], crate::BlockConfig::blocks_per_axis(2, 1))
                 .unwrap();
         let mut digest =
-            RankKnotStorage::<f32>::with_layout(layout, crate::RankKnotConfig::default());
+            TensorDigest::<f32>::with_layout(layout, crate::RankKnotConfig::default());
         digest
             .update(&(0..20).map(|value| value as f32).collect::<Vec<_>>())
             .unwrap();
         let shape = digest.block_shape().to_vec();
-        let distributions = digest.analyze().unwrap();
+        let distributions = digest.analyze();
         handle(&server, &shape, &distributions, &mut digest);
         drop(server);
 

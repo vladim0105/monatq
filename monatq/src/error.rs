@@ -5,23 +5,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything a public monatq call can refuse to do.
 ///
-/// Operations that cannot fail keep infallible signatures. In particular `quantile`,
-/// `quantiles`, `flush`, `numel`, and `shape` never return an error, because the crate
-/// documents NaN-free input as a precondition of `update` rather than validating it on the
-/// hot path.
+/// Operations that cannot fail keep infallible signatures: `quantile`, `quantiles`, `cdf`,
+/// `flush`, `merge_all`, `analyze`, `without_zeros`, `numel`, and `shape` never return an error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The selected kernel does not implement this operation.
-    ///
-    /// This is a property of the kernel, not of the data: the same call on the same digest
-    /// will never start succeeding.
-    #[error("{kernel} does not implement {operation}")]
-    Unsupported {
-        kernel: &'static str,
-        operation: &'static str,
-    },
-
     /// A tensor sample did not match the digest's element count.
     #[error("tensor sample has {actual} elements but this digest tracks {expected}")]
     ShapeMismatch { expected: usize, actual: usize },
@@ -77,11 +65,6 @@ impl Error {
             Self::Io(error) => Some(error.kind()),
             _ => None,
         }
-    }
-
-    /// True when the selected kernel simply does not implement the operation.
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, Self::Unsupported { .. })
     }
 
     /// True when the offered bytes were readable but are not a usable snapshot.

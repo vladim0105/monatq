@@ -1,7 +1,5 @@
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{
-    PyIOError, PyIndexError, PyNotImplementedError, PyRuntimeError, PyValueError,
-};
+use pyo3::exceptions::{PyIOError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,7 +11,6 @@ use std::time::Duration;
 /// gives Python callers ordinary, catchable exceptions instead.
 fn to_py_err(error: monatq::Error) -> PyErr {
     match error {
-        monatq::Error::Unsupported { .. } => PyNotImplementedError::new_err(error.to_string()),
         monatq::Error::IndexOutOfBounds { .. } => PyIndexError::new_err(error.to_string()),
         monatq::Error::ShapeMismatch { .. }
         | monatq::Error::InvalidInput { .. }
@@ -153,8 +150,8 @@ macro_rules! dispatch_rewrap {
 impl From<monatq::AnyTensorDigest> for Inner {
     fn from(any: monatq::AnyTensorDigest) -> Self {
         match any {
-            monatq::AnyTensorDigest::RankKnotF32(d) => Inner::F32(d),
-            monatq::AnyTensorDigest::RankKnotI32(d) => Inner::I32(d),
+            monatq::AnyTensorDigest::F32(d) => Inner::F32(d),
+            monatq::AnyTensorDigest::I32(d) => Inner::I32(d),
         }
     }
 }
@@ -211,7 +208,7 @@ impl Inner {
         self.flush();
         dispatch!(self, d => d.cell_quantiles(idx, qs))
     }
-    fn analyze(&mut self) -> monatq::Result<Vec<monatq::Distribution>> {
+    fn analyze(&mut self) -> Vec<monatq::Distribution> {
         dispatch!(self, d => d.analyze())
     }
     fn merge_cells(&mut self, indices: &[usize]) -> monatq::Result<Self> {
@@ -220,11 +217,11 @@ impl Inner {
     fn merge_channels(&mut self, channel_indices: &[usize]) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.merge_channels(channel_indices)?))
     }
-    fn merge_all(&mut self) -> monatq::Result<Self> {
-        Ok(dispatch_rewrap!(self, d => d.merge_all()?))
+    fn merge_all(&mut self) -> Self {
+        dispatch_rewrap!(self, d => d.merge_all())
     }
-    fn without_zeros(&mut self) -> monatq::Result<Self> {
-        Ok(dispatch_rewrap!(self, d => d.without_zeros()?))
+    fn without_zeros(&mut self) -> Self {
+        dispatch_rewrap!(self, d => d.without_zeros())
     }
     fn save(&mut self, path: &str) -> monatq::Result<()> {
         dispatch!(self, d => d.save(path))
@@ -503,14 +500,12 @@ impl PyTensorDigest {
         self.inner.cell_quantiles(idx, &qs).map_err(to_py_err)
     }
 
-    fn analyze(&mut self) -> PyResult<Vec<String>> {
-        Ok(self
-            .inner
+    fn analyze(&mut self) -> Vec<String> {
+        self.inner
             .analyze()
-            .map_err(to_py_err)?
             .iter()
             .map(|d| d.to_string())
-            .collect())
+            .collect()
     }
 
     fn merge_cells(&mut self, indices: Vec<usize>) -> PyResult<PyTensorDigest> {
@@ -528,20 +523,20 @@ impl PyTensorDigest {
         })
     }
 
-    fn merge_all(&mut self) -> PyResult<PyTensorDigest> {
-        Ok(PyTensorDigest {
-            inner: self.inner.merge_all().map_err(to_py_err)?,
-        })
+    fn merge_all(&mut self) -> PyTensorDigest {
+        PyTensorDigest {
+            inner: self.inner.merge_all(),
+        }
     }
 
     /// Copy of this digest with values at zero removed.
     ///
     /// Quantiles of the result describe the nonzero subpopulation; `count` is unchanged and
     /// no longer matches it.
-    fn without_zeros(&mut self) -> PyResult<PyTensorDigest> {
-        Ok(PyTensorDigest {
-            inner: self.inner.without_zeros().map_err(to_py_err)?,
-        })
+    fn without_zeros(&mut self) -> PyTensorDigest {
+        PyTensorDigest {
+            inner: self.inner.without_zeros(),
+        }
     }
 
     fn save(&mut self, path: &str) -> PyResult<()> {

@@ -19,9 +19,9 @@ Notable changes to `monatq` are documented in this file.
 ### Breaking changes
 
 - **Removed `TDigest` kernel and kernel generic parameter.** RankKnot is now the sole quantile summary backend:
-  - Removed `TDigest`, `TDigestConfig`, `DigestKernel`, and the `RankKnot` marker type.
-  - Simplified `TensorDigest<T, K = RankKnot>` to `TensorDigest<T>`.
-  - Removed `AnyTensorDigest::TDigestF32` and `AnyTensorDigest::TDigestI32`; `from_bytes` / `load` only decode RankKnot snapshots.
+  - Removed `TDigest`, `TDigestConfig`, `DigestKernel`, `RankKnot` marker, `Error::Unsupported`, and `AnyTensorDigest::kernel_name`.
+  - Simplified `TensorDigest<T, K = RankKnot>` to `TensorDigest<T>`, `AnyTensorDigest` variants to `F32` / `I32`, and removed unnecessary `serde` bounds from `to_bytes` / `save` / `from_bytes` / `load`.
+  - Made `merge_all`, `analyze`, and `without_zeros` infallible (returning `Self` / `Vec<Distribution>` directly instead of `Result`).
   - Python: removed `kernel` and `compression` parameters from `TensorDigest(...)`. `digest.kernel` continues to return `"rankknot"`.
 
 ### Changed

@@ -248,7 +248,7 @@ fn measure_merge(
     digest.flush();
 
     let baseline = begin_heap_measurement();
-    let mut merged = digest.merge_all()?;
+    let mut merged = digest.merge_all();
     let heap = finish_heap_measurement(baseline);
     drop(digest);
 

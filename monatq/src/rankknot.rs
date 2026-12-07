@@ -3,11 +3,39 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 use crate::{
-    Result, TensorValue,
+    BlockConfig, Result, TensorValue,
     block::BlockLayout,
     error::{check_index, check_sample_len},
-    kernels::RankKnotConfig,
 };
+
+/// One weighted support location in a [`TensorDigest`] summary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knot {
+    /// Representative value (exact for pure knots, weighted mean for mixed knots).
+    pub value: f32,
+    /// Stored observation count for this knot.
+    pub count: u32,
+    /// `true` when this knot represents one exact repeated value rather than a merged group.
+    pub pure: bool,
+}
+
+/// Configuration for [`TensorDigest`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RankKnotConfig {
+    /// New values each block collects before parallel compression. The digest buffers
+    /// `ceil(buffer_capacity / block_len)` whole tensor rows, so with one-element blocks this
+    /// is the number of buffered samples. When one sample already fills a block, or when this
+    /// is zero, every sample is compressed immediately without a buffer.
+    pub buffer_capacity: usize,
+}
+
+impl Default for RankKnotConfig {
+    fn default() -> Self {
+        Self {
+            buffer_capacity: 16,
+        }
+    }
+}
 
 pub const RANK_KNOT_K: usize = 32;
 
@@ -33,7 +61,7 @@ pub(crate) const RANK_KNOT_KERNEL_TAG: u8 = 0x52;
 /// Snapshot format revision. Bump whenever the field layout below changes.
 const RANK_KNOT_FORMAT_VERSION: u16 = 8;
 
-/// On-disk form of [`RankKnotStorage`].
+/// On-disk form of [`TensorDigest`].
 ///
 /// The encoding constants travel with the data. `RANK_KNOT_K` is an unstable internal, so a
 /// snapshot written by a future build with a different knot count must be rejected rather
@@ -218,16 +246,20 @@ impl RankKnotScratch {
 ///
 /// # Element types and precision
 ///
+/// A tensor-wide approximate quantile digest backed by RankKnot (268 bytes of state per block).
+///
 /// Summary state is `f32` regardless of `T`, so an `i32` stream is summarised at `f32`
 /// resolution: magnitudes above 2^24 (16,777,216) are not exactly representable and both
-/// knots and extrema round to the nearest `f32`. This is not a RankKnot-specific limit. The
-/// crate reports quantiles as `f32` for every element type and the t-digest kernel keeps
-/// `f32` centroids for `i32` tensors too, so the ceiling is the same on either kernel.
+/// knots and extrema round to the nearest `f32`.
 ///
-/// `T` survives here only where it is genuinely load-bearing: the input buffer holds raw
-/// `T` so ingestion stays a `copy_from_slice`, and the snapshot records `T::DTYPE_TAG` so an
-/// `i32` snapshot cannot be loaded as `f32`.
-pub(crate) struct RankKnotStorage<T> {
+/// ```
+/// use monatq::TensorDigest;
+///
+/// let mut digest = TensorDigest::<f32>::new(&[2, 2]);
+/// digest.update(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+/// assert_eq!(digest.quantile(0.5), vec![1.0, 2.0, 3.0, 4.0]);
+/// ```
+pub struct TensorDigest<T: TensorValue> {
     layout: BlockLayout,
     config: RankKnotConfig,
     /// Allocated lazily on the first buffered `update`, so loaded snapshots, merges, and
@@ -242,9 +274,42 @@ pub(crate) struct RankKnotStorage<T> {
     overflow_weights: Vec<(usize, u64)>,
 }
 
-impl<T: TensorValue> RankKnotStorage<T> {
-    pub(crate) fn with_config(shape: &[usize], config: RankKnotConfig) -> Self {
+/// Reports the tensor geometry only.
+impl<T: TensorValue> std::fmt::Debug for TensorDigest<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TensorDigest")
+            .field("shape", &self.shape())
+            .field("block_shape", &self.block_shape())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: TensorValue> TensorDigest<T> {
+    /// Construct a tensor digest using the default [`RankKnotConfig`].
+    pub fn new(shape: &[usize]) -> Self {
+        Self::with_config(shape, RankKnotConfig::default())
+    }
+
+    /// Construct a tensor digest using an explicit [`RankKnotConfig`].
+    pub fn with_config(shape: &[usize], config: RankKnotConfig) -> Self {
         Self::with_layout(BlockLayout::default_for(shape), config)
+    }
+
+    /// Construct a digest with one-dimensional axis-local groups, selected by size or count.
+    /// The axis, the positive size or count, and the resulting layout are validated.
+    pub fn with_block_config(
+        shape: &[usize],
+        config: RankKnotConfig,
+        blocks: BlockConfig,
+    ) -> Result<Self> {
+        let layout = BlockLayout::new(shape, blocks)?;
+        Ok(Self::with_layout(layout, config))
+    }
+
+    /// Construct a blocked digest with the default [`RankKnotConfig`].
+    pub fn with_blocks(shape: &[usize], blocks: BlockConfig) -> Result<Self> {
+        Self::with_block_config(shape, RankKnotConfig::default(), blocks)
     }
 
     pub(crate) fn with_layout(layout: BlockLayout, config: RankKnotConfig) -> Self {
@@ -374,38 +439,48 @@ impl<T: TensorValue> RankKnotStorage<T> {
         *sample_count = sample_count.saturating_add(rows as u64);
     }
 
-    pub(crate) fn sample_count(&self) -> u64 {
+    /// Number of accepted samples, including samples flushed for this query.
+    pub fn sample_count(&mut self) -> u64 {
+        self.flush();
         self.sample_count
     }
 
-    pub(crate) fn config(&self) -> &RankKnotConfig {
+    /// Active [`RankKnotConfig`] for this digest.
+    pub fn config(&self) -> &RankKnotConfig {
         &self.config
     }
 
-    pub(crate) fn min(&mut self) -> Vec<f32> {
+    /// Minimum for each statistical block, in compact row-major order.
+    pub fn min(&mut self) -> Vec<f32> {
         self.flush();
         self.states.iter().map(|state| state.min).collect()
     }
 
-    pub(crate) fn max(&mut self) -> Vec<f32> {
+    /// Maximum for each statistical block, in compact row-major order.
+    pub fn max(&mut self) -> Vec<f32> {
         self.flush();
         self.states.iter().map(|state| state.max).collect()
     }
 
-    /// Callers reach this through `TensorDigest`, which validates `idx` first.
-    pub(crate) fn cell_min(&mut self, idx: usize) -> f32 {
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_min(&mut self, idx: usize) -> Result<f32> {
+        check_index(idx, self.layout.block_count())?;
         self.flush();
-        self.states[idx].min
+        Ok(self.states[idx].min)
     }
 
-    /// Callers reach this through `TensorDigest`, which validates `idx` first.
-    pub(crate) fn cell_max(&mut self, idx: usize) -> f32 {
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_max(&mut self, idx: usize) -> Result<f32> {
+        check_index(idx, self.layout.block_count())?;
         self.flush();
-        self.states[idx].max
+        Ok(self.states[idx].max)
     }
 
-    /// Callers reach this through `TensorDigest`, which validates `idx` first.
-    pub(crate) fn cell_knots(&mut self, idx: usize) -> Vec<crate::Knot> {
+    /// Return the active weighted support knots for one atomic block in ascending value order.
+    ///
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_knots(&mut self, idx: usize) -> Result<Vec<Knot>> {
+        check_index(idx, self.layout.block_count())?;
         self.flush();
         let state = &self.states[idx];
         let mut knots = Vec::new();
@@ -413,13 +488,13 @@ impl<T: TensorValue> RankKnotStorage<T> {
             if count == 0 {
                 break;
             }
-            knots.push(crate::Knot {
+            knots.push(Knot {
                 value: state.values[i],
                 count,
                 pure: state.pure_mask & (1_u32 << i) != 0,
             });
         }
-        knots
+        Ok(knots)
     }
 
     /// Number of atomic blocks per channel in compact block geometry.
@@ -445,7 +520,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// Scratch is one 32 KiB buffer, reused at every node. A selection of `M` blocks keeps one
     /// fan-in of partial summaries per level and recompresses `ceil(log_F(M))` times along the
     /// longest path, with `F = MERGE_FANIN`.
-    pub(crate) fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
+    pub fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
         self.flush();
         self.merge_n(indices.len(), &|offset| indices[offset])
     }
@@ -455,7 +530,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// A "channel" is a contiguous block of `H×W` flat positions; for a 4-D tensor
     /// `[B, C, H, W]` the channel flat index is `b * C + c`. The selected blocks go through
     /// the same balanced compression as [`Self::merge_cells`].
-    pub(crate) fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
+    pub fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
         let hw = self.spatial_size();
         let mut cells = Vec::with_capacity(channel_indices.len() * hw);
         for &channel in channel_indices {
@@ -478,15 +553,16 @@ impl<T: TensorValue> RankKnotStorage<T> {
         self.merge_cells(&cells)
     }
 
-    /// Merge every tensor position into one single-position digest.
-    pub(crate) fn merge_all(&mut self) -> Result<Self> {
+    /// Merge every atomic block exactly once into a scalar digest.
+    pub fn merge_all(&mut self) -> Self {
         self.flush();
         let count = self.layout.block_count();
         self.merge_n(count, &|offset| offset)
+            .expect("0..block_count() indices are always in bounds")
     }
 
     /// Merge another digest with identical shape and block layout into `self` block-by-block.
-    pub(crate) fn merge(&mut self, other: &mut Self) -> Result<()> {
+    pub fn merge(&mut self, other: &mut Self) -> Result<()> {
         if self.layout != other.layout {
             return Err(crate::Error::IncompatibleLayout {
                 operation: "merge",
@@ -532,11 +608,11 @@ impl<T: TensorValue> RankKnotStorage<T> {
     }
 
     /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.
-    pub(crate) fn merge_axis(&mut self, axis: isize) -> Result<Self> {
+    pub fn merge_axis(&mut self, axis: isize) -> Result<Self> {
         self.flush();
         let (out_shape, _outer, axis_len, inner) =
             crate::block::resolve_merge_axis(self.layout.shape(), axis)?;
-        let mut merged = RankKnotStorage::with_config(&out_shape, self.config);
+        let mut merged = Self::with_config(&out_shape, self.config);
         if axis_len == 0 || merged.states.is_empty() {
             return Ok(merged);
         }
@@ -588,7 +664,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// identity so it does not allocate an index vector; `merge_cells` passes the caller's
     /// selection.
     fn merge_n(&self, len: usize, index_of: &(impl Fn(usize) -> usize + Sync)) -> Result<Self> {
-        let mut merged = RankKnotStorage::with_config(&[1], self.config);
+        let mut merged = Self::with_config(&[1], self.config);
         if len == 0 {
             return Ok(merged);
         }
@@ -689,9 +765,9 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// that count differs per position. It is carried over unchanged and no longer agrees
     /// with the filtered distribution. Treat a filtered digest as a shape to look at, not as
     /// a population to count.
-    pub(crate) fn without_zeros(&mut self) -> Self {
+    pub fn without_zeros(&mut self) -> Self {
         self.flush();
-        let mut filtered = RankKnotStorage::with_layout(self.layout.clone(), self.config);
+        let mut filtered = Self::with_layout(self.layout.clone(), self.config);
         filtered.sample_count = self.sample_count;
         let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
         let src_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
@@ -764,7 +840,7 @@ impl<T: TensorValue> RankKnotStorage<T> {
     /// knob that does not affect the encoded distribution, so a loaded digest starts from
     /// [`RankKnotConfig::default`] and callers who care must reapply their own value.
     #[allow(clippy::wrong_self_convention)]
-    pub(crate) fn to_bytes(&mut self) -> Result<Vec<u8>> {
+    pub fn to_bytes(&mut self) -> Result<Vec<u8>> {
         self.flush();
         let snapshot = RankKnotSnapshot {
             kernel_tag: RANK_KNOT_KERNEL_TAG,
@@ -781,10 +857,22 @@ impl<T: TensorValue> RankKnotStorage<T> {
         zstd::encode_all(payload.as_slice(), 3).map_err(crate::Error::Io)
     }
 
+    /// Save this digest to a file.
+    pub fn save(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        std::fs::write(path, bytes).map_err(crate::Error::Io)
+    }
+
     /// Load and decompress a snapshot from memory.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let payload = zstd::decode_all(bytes).map_err(|error| invalid_data(error.to_string()))?;
         Self::from_payload(&payload)
+    }
+
+    /// Load a digest from a file.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let bytes = std::fs::read(path).map_err(crate::Error::Io)?;
+        Self::from_bytes(&bytes)
     }
 
     /// Decode an uncompressed snapshot payload.
@@ -963,24 +1051,50 @@ fn population_weight(count: u32, observation_weight: u64, count_total: u64) -> u
     (u128::from(count) * u128::from(observation_weight) / u128::from(count_total)) as u64
 }
 
-impl<T: TensorValue> RankKnotStorage<T> {
-    pub(crate) fn shape(&self) -> &[usize] {
+impl<T: TensorValue> TensorDigest<T> {
+    /// Shape of the tensors accepted by [`Self::update`], as passed at construction.
+    ///
+    /// For a blocked digest, query results follow [`Self::block_shape`] instead.
+    pub fn shape(&self) -> &[usize] {
         self.layout.input_shape()
     }
-    pub(crate) fn numel(&self) -> usize {
+
+    /// Total number of elements (the product of the shape dimensions).
+    pub fn numel(&self) -> usize {
         self.layout.input_numel()
     }
-    pub(crate) fn block_shape(&self) -> &[usize] {
+
+    /// Compact row-major atomic-block shape used by queries, selections, and merges.
+    ///
+    /// Equal to [`Self::shape`] for an elementwise digest.
+    pub fn block_shape(&self) -> &[usize] {
         self.layout.shape()
     }
-    pub(crate) fn block_count(&self) -> usize {
+
+    /// Number of independently tracked statistical blocks (the product of
+    /// [`Self::block_shape`]).
+    pub fn block_count(&self) -> usize {
         self.layout.block_count()
     }
-    pub(crate) fn block_config(&self) -> crate::BlockConfig {
+
+    /// The block grouping in resolved form: the axis is a nonnegative index, and a count is
+    /// the effective count after clamping to the axis length.
+    pub fn block_config(&self) -> BlockConfig {
         self.layout.config()
     }
 
-    pub(crate) fn reshape(&mut self, shape: &[usize]) -> Result<()> {
+    /// Change the tensor shape accepted by [`Self::update`], keeping the current block grouping.
+    ///
+    /// ```
+    /// use monatq::TensorDigest;
+    ///
+    /// let mut digest = TensorDigest::<f32>::new(&[2, 3]);
+    /// digest.update(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    /// digest.reshape(&[3, 2]).unwrap();
+    /// assert_eq!(digest.shape(), &[3, 2]);
+    /// assert_eq!(digest.quantile(1.0), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    /// ```
+    pub fn reshape(&mut self, shape: &[usize]) -> Result<()> {
         let change = self
             .layout
             .retarget(shape, self.layout.config(), "reshape")?;
@@ -988,24 +1102,44 @@ impl<T: TensorValue> RankKnotStorage<T> {
         Ok(())
     }
 
-    pub(crate) fn remap(&mut self, shape: &[usize], blocks: crate::BlockConfig) -> Result<()> {
+    /// Change the tensor shape and the block grouping together.
+    pub fn remap(&mut self, shape: &[usize], blocks: BlockConfig) -> Result<()> {
         let change = self.layout.retarget(shape, blocks, "remap")?;
         self.apply_layout(change);
         Ok(())
     }
 
-    pub(crate) fn permute(&mut self, axes: &[isize]) -> Result<()> {
+    /// Reorder the tensor axes, like numpy's `transpose(axes)` or torch's `permute(*dims)`.
+    ///
+    /// ```
+    /// use monatq::TensorDigest;
+    ///
+    /// let mut digest = TensorDigest::<f32>::new(&[2, 3]);
+    /// digest.update(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+    /// digest.permute(&[1, 0]).unwrap();
+    /// assert_eq!(digest.shape(), &[3, 2]);
+    /// assert_eq!(digest.quantile(1.0), vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    /// ```
+    pub fn permute(&mut self, axes: &[isize]) -> Result<()> {
         let change = self.layout.permute(axes)?;
         self.apply_layout(change);
         Ok(())
     }
 
-    pub(crate) fn total_weight(&self, idx: usize) -> Result<u32> {
+    /// Total flushed observation weight for an atomic block.
+    ///
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn total_weight(&self, idx: usize) -> Result<u32> {
         check_index(idx, self.layout.block_count())?;
         Ok(self.observation_weight(idx).min(u64::from(u32::MAX)) as u32)
     }
 
-    pub(crate) fn update(&mut self, data: &[T]) -> Result<()> {
+    /// Add one row-major tensor sample.
+    ///
+    /// Fails with [`crate::Error::ShapeMismatch`] if `data` does not have exactly
+    /// [`Self::numel`] elements, or [`crate::Error::InvalidInput`] if `data` contains a `NaN`
+    /// value. The digest is left untouched on error.
+    pub fn update(&mut self, data: &[T]) -> Result<()> {
         let input_numel = self.layout.input_numel();
         check_sample_len(data.len(), input_numel)?;
         if T::contains_nan(data) {
@@ -1036,7 +1170,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
         Ok(())
     }
 
-    pub(crate) fn update_batch(&mut self, data: &[T]) -> Result<()> {
+    /// Add a contiguous batch of `N` row-major tensor samples (`data.len() == N * numel()`).
+    pub fn update_batch(&mut self, data: &[T]) -> Result<()> {
         let input_numel = self.layout.input_numel();
         if input_numel == 0 {
             return check_sample_len(data.len(), 0);
@@ -1109,7 +1244,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
         Ok(())
     }
 
-    pub(crate) fn flush(&mut self) {
+    /// Flush buffered samples into storage.
+    pub fn flush(&mut self) {
         if self.n_buffered == 0 {
             return;
         }
@@ -1124,7 +1260,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
         self.n_buffered = 0;
     }
 
-    pub(crate) fn quantile(&mut self, q: f32) -> Vec<f32> {
+    /// Compute one quantile per statistical block, in compact row-major block shape.
+    pub fn quantile(&mut self, q: f32) -> Vec<f32> {
         self.flush();
         self.states
             .par_iter()
@@ -1133,7 +1270,9 @@ impl<T: TensorValue> RankKnotStorage<T> {
             .collect()
     }
 
-    pub(crate) fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
+    /// Compute one quantile per statistical block directly into a caller-provided slice of
+    /// length [`Self::block_count`], avoiding output allocation.
+    pub fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
         check_sample_len(out.len(), self.states.len())?;
         self.flush();
         out.par_iter_mut()
@@ -1143,7 +1282,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
         Ok(())
     }
 
-    pub(crate) fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
+    /// Compute several quantiles per statistical block.
+    pub fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
         self.flush();
         if qs.is_empty() {
             return Vec::new();
@@ -1171,7 +1311,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
         results
     }
 
-    pub(crate) fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
+    /// Compute several quantiles for one atomic block index.
+    pub fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
         self.flush();
         let mut out = vec![0.0_f32; qs.len()];
@@ -1179,7 +1320,9 @@ impl<T: TensorValue> RankKnotStorage<T> {
         Ok(out)
     }
 
-    pub(crate) fn cdf(&mut self, x: f32) -> Vec<f32> {
+    /// Estimate the empirical CDF `P(X <= x)` for every statistical block, in compact
+    /// row-major block shape.
+    pub fn cdf(&mut self, x: f32) -> Vec<f32> {
         self.flush();
         self.states
             .par_iter()
@@ -1188,7 +1331,8 @@ impl<T: TensorValue> RankKnotStorage<T> {
             .collect()
     }
 
-    pub(crate) fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
+    /// Estimate the empirical CDF `P(X <= x)` for each value in `xs` at one atomic block.
+    pub fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
         self.flush();
         let state = &self.states[idx];
@@ -1202,10 +1346,10 @@ impl<T: TensorValue> RankKnotStorage<T> {
             .collect())
     }
 
-    pub(crate) fn analyze(&mut self) -> Result<Vec<crate::Distribution>> {
+    /// Analyze the distribution of every statistical block, in compact row-major order.
+    pub fn analyze(&mut self) -> Vec<crate::Distribution> {
         self.flush();
-        Ok(self
-            .states
+        self.states
             .par_iter()
             .with_min_len(64)
             .map(|state| {
@@ -1215,16 +1359,16 @@ impl<T: TensorValue> RankKnotStorage<T> {
                 let total = count_total(state) as f64;
                 crate::distribution::classify(|q| query_with_total(state, total, q))
             })
-            .collect())
+            .collect()
     }
 
     #[cfg(feature = "visualize")]
-    pub(crate) fn visualize(&mut self) -> Result<()> {
+    pub fn visualize(&mut self) -> Result<()> {
         crate::server::serve(self)
     }
 
     #[cfg(feature = "visualize")]
-    pub(crate) fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+    pub fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
         crate::server::serve_until(self, stop)
     }
 }
@@ -2016,7 +2160,7 @@ mod tests {
     fn blocked_mode_never_allocates_or_uses_tensor_row_buffer() {
         let layout =
             BlockLayout::new(&[4, 1024], crate::BlockConfig::blocks_per_axis(4, 1)).unwrap();
-        let mut storage = RankKnotStorage::<f32>::with_layout(
+        let mut storage = TensorDigest::<f32>::with_layout(
             layout,
             RankKnotConfig {
                 buffer_capacity: 256,
@@ -2032,7 +2176,7 @@ mod tests {
     fn small_blocks_buffer_enough_rows_to_fill_capacity() {
         let layout = BlockLayout::new(&[2, 8], crate::BlockConfig::block_size(4, 1)).unwrap();
         let mut storage =
-            RankKnotStorage::<f32>::with_layout(layout, RankKnotConfig { buffer_capacity: 8 });
+            TensorDigest::<f32>::with_layout(layout, RankKnotConfig { buffer_capacity: 8 });
         assert_eq!(storage.buffer_rows, 2);
         assert!(storage.row_buffer.is_empty());
         storage.update(&[1.0; 16]).unwrap();
@@ -2058,7 +2202,7 @@ mod tests {
     fn zero_capacity_disables_buffer_for_blocks() {
         let layout = BlockLayout::new(&[2, 8], crate::BlockConfig::block_size(4, 1)).unwrap();
         let mut storage =
-            RankKnotStorage::<f32>::with_layout(layout, RankKnotConfig { buffer_capacity: 0 });
+            TensorDigest::<f32>::with_layout(layout, RankKnotConfig { buffer_capacity: 0 });
         assert!(storage.row_buffer.is_empty());
         storage.update(&[1.0; 16]).unwrap();
         assert_eq!(
@@ -2072,9 +2216,9 @@ mod tests {
     #[test]
     fn zero_capacity_updates_immediately_without_buffering() {
         let mut direct =
-            RankKnotStorage::<f32>::with_config(&[2], RankKnotConfig { buffer_capacity: 0 });
+            TensorDigest::<f32>::with_config(&[2], RankKnotConfig { buffer_capacity: 0 });
         let mut single =
-            RankKnotStorage::<f32>::with_config(&[2], RankKnotConfig { buffer_capacity: 1 });
+            TensorDigest::<f32>::with_config(&[2], RankKnotConfig { buffer_capacity: 1 });
         for i in 0..100 {
             let sample = [i as f32, -(i as f32)];
             direct.update(&sample).unwrap();
@@ -2095,7 +2239,7 @@ mod tests {
     /// Build a valid snapshot payload, let `tamper` corrupt it, and assert the loader
     /// refuses it. Snapshots are untrusted input, so every guard needs direct coverage.
     fn assert_rejected(tamper: impl FnOnce(&mut RankKnotSnapshot), expected_fragment: &str) {
-        let mut storage = RankKnotStorage::with_config(&[2], RankKnotConfig::default());
+        let mut storage = TensorDigest::with_config(&[2], RankKnotConfig::default());
         for index in 0..1_000 {
             storage.update(&[index as f32, -(index as f32)]).unwrap();
         }
@@ -2107,7 +2251,7 @@ mod tests {
         tamper(&mut snapshot);
 
         let tampered = bincode2::serialize(&snapshot).expect("reserialization failed");
-        let Err(error) = RankKnotStorage::<f32>::from_payload(&tampered) else {
+        let Err(error) = TensorDigest::<f32>::from_payload(&tampered) else {
             panic!("tampered snapshot must be rejected");
         };
         assert!(error.is_invalid_snapshot(), "unexpected error: {error}");
@@ -2215,7 +2359,7 @@ mod tests {
 
     #[test]
     fn heavy_atom_reallocates_remaining_knots_to_sparse_tail() {
-        let mut storage = RankKnotStorage::<f32>::with_config(&[1], RankKnotConfig::default());
+        let mut storage = TensorDigest::<f32>::with_config(&[1], RankKnotConfig::default());
         for i in 0..10_000 {
             let v = if i % 20 == 0 {
                 (i / 20) as f32 + 1.0
@@ -2237,7 +2381,7 @@ mod tests {
 
     #[test]
     fn outer_mixed_knot_interpolates_toward_exact_extrema() {
-        let mut storage = RankKnotStorage::<f32>::with_config(&[1], RankKnotConfig::default());
+        let mut storage = TensorDigest::<f32>::with_config(&[1], RankKnotConfig::default());
         for i in 1..=2_000 {
             storage.update(&[i as f32]).unwrap();
         }
@@ -2264,17 +2408,17 @@ mod tests {
 
     #[test]
     fn merged_state_keeps_the_encoding_invariants() {
-        let mut storage = RankKnotStorage::with_config(&[4], RankKnotConfig::default());
+        let mut storage = TensorDigest::with_config(&[4], RankKnotConfig::default());
         for index in 0..5_000 {
             let value = (index % 331) as f32;
             storage
                 .update(&[value, -value, 3.0, f32::INFINITY])
                 .unwrap();
         }
-        let merged = storage.merge_all().unwrap();
+        let merged = storage.merge_all();
         assert!(merged.row_buffer.is_empty());
         let state = &merged.states[0];
-        assert_eq!(merged.sample_count(), 20_000);
+        assert_eq!(merged.sample_count, 20_000);
         assert_eq!(count_total(state), 20_000);
         assert_eq!(merged.observation_weight(0), 20_000);
         let active = (0..RANK_KNOT_K)
@@ -2297,7 +2441,7 @@ mod tests {
     #[test]
     fn reshape_keeps_pending_rows_until_a_later_flush() {
         let mut storage =
-            RankKnotStorage::<f32>::with_config(&[2, 3], RankKnotConfig { buffer_capacity: 8 });
+            TensorDigest::<f32>::with_config(&[2, 3], RankKnotConfig { buffer_capacity: 8 });
         let sample = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         storage.update(&sample).unwrap();
         assert_eq!(storage.n_buffered, 1);
@@ -2310,7 +2454,7 @@ mod tests {
         assert_eq!(storage.row_buffer, pending);
         assert!((0..6).all(|i| storage.observation_weight(i) == 0));
 
-        let mut blocked = RankKnotStorage::<f32>::with_layout(
+        let mut blocked = TensorDigest::<f32>::with_layout(
             BlockLayout::new(&[2, 8], crate::BlockConfig::block_size(4, -1)).unwrap(),
             RankKnotConfig { buffer_capacity: 8 },
         );
@@ -2347,7 +2491,7 @@ mod tests {
     #[test]
     fn apply_layout_permutes_summaries_without_moving_pending_rows() {
         let mut storage =
-            RankKnotStorage::<f32>::with_config(&[4], RankKnotConfig { buffer_capacity: 4 });
+            TensorDigest::<f32>::with_config(&[4], RankKnotConfig { buffer_capacity: 4 });
         storage.update(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let pending = storage.row_buffer.clone();
         let buffered = storage.n_buffered;
@@ -2393,7 +2537,7 @@ mod tests {
     #[test]
     fn overflowing_counts_are_halved_without_dropping_knots() {
         let mut storage =
-            RankKnotStorage::<f32>::with_config(&[1], RankKnotConfig { buffer_capacity: 0 });
+            TensorDigest::<f32>::with_config(&[1], RankKnotConfig { buffer_capacity: 0 });
         let state = &mut storage.states[0];
         state.values[0] = 1.0;
         state.values[1] = 2.0;
@@ -2417,13 +2561,13 @@ mod tests {
         assert_eq!(state.counts[1], 2);
         assert!(count_total(state) <= storage.observation_weight(0));
         let bytes = storage.to_bytes().unwrap();
-        let restored = RankKnotStorage::<f32>::from_bytes(&bytes).unwrap();
+        let restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
         assert!(restored.row_buffer.is_empty());
     }
 
     #[test]
     fn encoded_state_invariants_hold() {
-        let mut storage = RankKnotStorage::with_config(
+        let mut storage = TensorDigest::with_config(
             &[1],
             RankKnotConfig {
                 buffer_capacity: 17,

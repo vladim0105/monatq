@@ -60,7 +60,7 @@ fn merge_fidelity(
     }
 
     let qs = (1..1_000).map(|i| i as f32 / 1_000.0).collect::<Vec<_>>();
-    let mut merged = digest.merge_all().unwrap();
+    let mut merged = digest.merge_all();
     assert_eq!(merged.sample_count(), (channels * rows) as u64);
     assert_eq!(merged.min()[0], truth[0]);
     assert_eq!(merged.max()[0], truth[truth.len() - 1]);
@@ -326,7 +326,7 @@ fn merged_digests_keep_accepting_updates() {
     for i in 0..1_000 {
         digest.update(&[i as f32, i as f32]).unwrap();
     }
-    let mut merged = digest.merge_all().unwrap();
+    let mut merged = digest.merge_all();
     for _ in 0..2_000 {
         merged.update(&[2_000.0]).unwrap();
     }
@@ -529,7 +529,7 @@ fn untyped_loader_detects_rankknot_snapshot() {
     let bytes = original.to_bytes().expect("serialization failed");
 
     let loaded = monatq::from_bytes(&bytes).expect("kernel detection failed");
-    assert_eq!(loaded.kernel_name(), "RankKnot");
+    assert_eq!(loaded.dtype_name(), "f32");
     assert_eq!(loaded.dtype_name(), "f32");
 }
 
@@ -590,7 +590,7 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
         td.update(&[step, step * 2, -step, 7]).unwrap();
     }
 
-    let mut merged = td.merge_all().unwrap();
+    let mut merged = td.merge_all();
     assert_eq!(merged.min()[0], -199.0);
     assert_eq!(merged.max()[0], 398.0);
     assert_eq!(merged.sample_count(), 800);

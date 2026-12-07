@@ -39,27 +39,15 @@ fn incompatible_layout_names_the_refused_operation() {
         "cannot reshape this digest: element count must be unchanged"
     );
     assert!(error.is_incompatible_layout());
-    assert!(!error.is_unsupported());
     assert!(!error.is_invalid_snapshot());
     let converted: std::io::Error = error.into();
     assert_eq!(converted.kind(), std::io::ErrorKind::InvalidInput);
 }
 
 #[test]
-fn error_messages_name_the_kernel_and_the_operation() {
-    let error = Error::Unsupported {
-        kernel: "TestKernel",
-        operation: "merge_all",
-    };
-    assert_eq!(error.to_string(), "TestKernel does not implement merge_all");
-    assert!(error.is_unsupported());
-}
-
-#[test]
 fn errors_convert_into_io_errors_for_io_shaped_callers() {
-    let converted: std::io::Error = Error::Unsupported {
-        kernel: "TestKernel",
-        operation: "merge_all",
+    let converted: std::io::Error = Error::InvalidInput {
+        reason: "NaN values are not supported",
     }
     .into();
     assert_eq!(converted.kind(), std::io::ErrorKind::InvalidInput);

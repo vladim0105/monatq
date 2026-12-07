@@ -42,7 +42,7 @@ let medians: Vec<f32> = digest.quantile(0.5);
 let [p10, p50, p90] = digest.quantiles(&[0.1, 0.5, 0.9])[..] else { panic!() };
 
 // Classify the distribution shape at each position
-let distributions = digest.analyze()?;
+let distributions = digest.analyze();
 ```
 
 ### Blockwise tracking for quantization
@@ -191,8 +191,9 @@ for the algorithm, invariants, complexity, and limitations.
 
 ### Errors
 
-Fallible calls return `monatq::Result<T>`. Queries that cannot fail — `quantile`,
-`quantiles`, `flush`, `block_count`, `shape` — stay infallible, so they need no `?`.
+Fallible calls return `monatq::Result<T>`. Queries and transforms that cannot fail —
+`quantile`, `quantiles`, `cdf`, `flush`, `merge_all`, `analyze`, `without_zeros`,
+`block_count`, `shape` — stay infallible, so they need no `?`.
 
 ```rust
 use monatq::{Error, TensorDigest};
@@ -209,10 +210,10 @@ match digest.update(&[1.0, 2.0]) {
 
 `Error` also distinguishes `InvalidSnapshot` (the bytes were read fine but do not
 describe a usable digest) from `Io` (the file or device failed), and carries
-`ShapeMismatch`, `IndexOutOfBounds`, `InvalidConfig`, and `IncompatibleLayout`.
+`ShapeMismatch`, `InvalidInput`, `IndexOutOfBounds`, `InvalidConfig`, and `IncompatibleLayout`.
 
-NaN input is a documented precondition rather than a checked one: `update` does not
-validate it, and a later flush will panic.
+NaN samples are rejected immediately by `update` / `update_batch` with `Error::InvalidInput`,
+leaving the digest untouched.
 
 ### Snapshots
 
@@ -226,9 +227,9 @@ let mut digest = TensorDigest::<f32>::new(&[3, 4]);
 let bytes = digest.to_bytes()?;
 let restored = TensorDigest::<f32>::from_bytes(&bytes)?;
 
-// Or detect both the kernel and the element type from the snapshot itself.
+// Or detect the element type from the snapshot itself.
 let restored_any = monatq::from_bytes(&bytes)?;
-println!("{} over {}", restored_any.kernel_name(), restored_any.dtype_name());
+println!("dtype: {}", restored_any.dtype_name());
 ```
 
 `to_bytes` uses the same zstd-compressed bincode snapshot format as `save`, so file and

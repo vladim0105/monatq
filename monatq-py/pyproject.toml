@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "monatq"
-description = "Approximate quantile tracking for tensors, with element-wise parallel updates and selectable summary kernels"
+description = "Approximate quantile tracking for tensors using the compact RankKnot summary"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Vladimir Monakhov" }]

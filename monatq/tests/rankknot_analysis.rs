@@ -14,7 +14,7 @@ fn classify(values: &[f32]) -> Distribution {
     for &v in values {
         td.update(&[v]).unwrap();
     }
-    td.analyze().unwrap()[0]
+    td.analyze()[0]
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn analyze_reports_unknown_for_degenerate_and_empty_positions() {
     // A position that never saw an observation must not be classified as anything.
     let mut empty = TensorDigest::<f32>::new(&[3]);
     assert_eq!(
-        empty.analyze().unwrap(),
+        empty.analyze(),
         vec![
             Distribution::Unknown,
             Distribution::Unknown,
@@ -66,7 +66,7 @@ fn analyze_classifies_each_position_independently() {
         td.update(&[n, u]).unwrap();
     }
     assert_eq!(
-        td.analyze().unwrap(),
+        td.analyze(),
         vec![Distribution::Normal, Distribution::Uniform]
     );
 }
@@ -91,7 +91,7 @@ fn without_zeros_recovers_the_shape_a_zero_spike_was_hiding() {
     assert_eq!(td.quantile(0.5)[0], 0.0);
     assert_eq!(td.quantile(0.75)[0], 0.0);
 
-    let mut filtered = td.without_zeros().unwrap();
+    let mut filtered = td.without_zeros();
     // The underlying normal is symmetric about zero, so the *median* legitimately stays near
     // zero after filtering. What must change is the spread: the quartiles should separate
     // and bracket the median from both sides.
@@ -117,14 +117,14 @@ fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
     }
     td.update(&[-42.0]).unwrap();
 
-    let mut filtered = td.without_zeros().unwrap();
+    let mut filtered = td.without_zeros();
     // Both extrema were nonzero, so filtering must not pull the range inwards.
     assert_eq!(filtered.min()[0], -42.0);
     assert_eq!(filtered.max()[0], 100.0);
     assert_eq!(filtered.quantile(0.0)[0], -42.0);
     assert_eq!(filtered.quantile(1.0)[0], 100.0);
     // The filtered digest is a real digest: it still answers and still merges.
-    assert!(filtered.merge_all().is_ok());
+    let _ = filtered.merge_all();
 }
 
 #[test]
@@ -133,12 +133,12 @@ fn without_zeros_on_an_all_zero_position_yields_an_empty_summary() {
     for _ in 0..200 {
         td.update(&[0.0]).unwrap();
     }
-    let mut filtered = td.without_zeros().unwrap();
+    let mut filtered = td.without_zeros();
     // Nothing survives; extrema are pinned to zero rather than left as ±inf sentinels.
     assert_eq!(filtered.min()[0], 0.0);
     assert_eq!(filtered.max()[0], 0.0);
     assert_eq!(filtered.quantile(0.5)[0], 0.0);
-    assert_eq!(filtered.analyze().unwrap()[0], Distribution::Unknown);
+    assert_eq!(filtered.analyze()[0], Distribution::Unknown);
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn without_zeros_survives_a_snapshot_round_trip() {
         let v = (step % 7) as f32 - 3.0;
         td.update(&[v, 0.0]).unwrap();
     }
-    let mut filtered = td.without_zeros().unwrap();
+    let mut filtered = td.without_zeros();
     let bytes = filtered.to_bytes().unwrap();
     let mut restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -167,12 +167,12 @@ fn without_zeros_updates_weights_so_subsequent_merges_are_unbiased() {
         let v0 = if i < 10 { 1_000.0 } else { 0.0 };
         td.update(&[v0, 1.0]).unwrap();
     }
-    let mut filtered = td.without_zeros().unwrap();
+    let mut filtered = td.without_zeros();
     assert_eq!(filtered.total_weight(0).unwrap(), 10);
     assert_eq!(filtered.total_weight(1).unwrap(), 1_000);
 
     // Merging must weight pos 0 as 10 observations and pos 1 as 1000, not 1000 vs 1000.
-    let mut merged = filtered.merge_all().unwrap();
+    let mut merged = filtered.merge_all();
     assert_eq!(merged.sample_count(), 1_010);
     assert_eq!(merged.quantile(0.5)[0], 1.0);
     assert_eq!(merged.quantile(0.95)[0], 1.0);

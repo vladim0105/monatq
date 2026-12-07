@@ -45,14 +45,14 @@ fn family_cases() -> [(Distribution, Vec<f32>); 4] {
 fn analyze_reference_families() {
     for (expected, values) in family_cases() {
         let mut d = make_digest(values);
-        assert_eq!(d.analyze().unwrap(), vec![expected], "family {expected:?}");
+        assert_eq!(d.analyze(), vec![expected], "family {expected:?}");
     }
 }
 
 #[test]
 fn analyze_degenerate() {
     let mut d = make_digest(std::iter::repeat_n(5.0f32, 200));
-    assert_eq!(d.analyze().unwrap()[0], Distribution::Unknown);
+    assert_eq!(d.analyze()[0], Distribution::Unknown);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn analyze_binormal() {
         .collect();
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mut d = make_digest(vals);
-    assert_eq!(d.analyze().unwrap()[0], Distribution::BiNormal);
+    assert_eq!(d.analyze()[0], Distribution::BiNormal);
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn analyze_tensor_positions_independently() {
     }
 
     let expected: Vec<_> = cases.into_iter().map(|(family, _)| family).collect();
-    assert_eq!(td.analyze().unwrap(), expected);
+    assert_eq!(td.analyze(), expected);
 }
 
 #[test]
@@ -91,6 +91,6 @@ fn analyze_small_n() {
     let mut normal_d = make_digest(samples(&normal_dist, 500));
     let mut uniform_d = make_digest(samples(&uniform_dist, 500));
 
-    assert_eq!(normal_d.analyze().unwrap()[0], Distribution::Normal);
-    assert_eq!(uniform_d.analyze().unwrap()[0], Distribution::Uniform);
+    assert_eq!(normal_d.analyze()[0], Distribution::Normal);
+    assert_eq!(uniform_d.analyze()[0], Distribution::Uniform);
 }

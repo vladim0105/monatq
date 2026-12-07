@@ -40,7 +40,7 @@ fn runtime_dtype_autodetection_from_bytes() {
     let mut f32_digest = make_f32_digest();
     let f32_bytes = f32_digest.to_bytes().expect("f32 serialization failed");
     match monatq::from_bytes(&f32_bytes).expect("f32 autodetection failed") {
-        AnyTensorDigest::RankKnotF32(mut loaded) => {
+        AnyTensorDigest::F32(mut loaded) => {
             assert_eq!(loaded.quantile(0.5), f32_digest.quantile(0.5));
         }
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
@@ -49,7 +49,7 @@ fn runtime_dtype_autodetection_from_bytes() {
     let mut i32_digest = make_i32_digest();
     let i32_bytes = i32_digest.to_bytes().expect("i32 serialization failed");
     match monatq::from_bytes(&i32_bytes).expect("i32 autodetection failed") {
-        AnyTensorDigest::RankKnotI32(mut loaded) => {
+        AnyTensorDigest::I32(mut loaded) => {
             assert_eq!(loaded.quantile(0.5), i32_digest.quantile(0.5));
         }
         other => panic!("expected i32 snapshot, got {}", other.dtype_name()),
@@ -73,7 +73,7 @@ fn file_and_bytes_formats_are_cross_compatible() {
     let loaded_from_memory_bytes = monatq::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
     match loaded_from_memory_bytes {
-        AnyTensorDigest::RankKnotF32(mut loaded) => assert_eq!(loaded.quantile(0.5), expected),
+        AnyTensorDigest::F32(mut loaded) => assert_eq!(loaded.quantile(0.5), expected),
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
     }
 }
