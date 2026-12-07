@@ -1,8 +1,8 @@
 use monatq::{Distribution, TensorDigest};
 use statrs::distribution::{ContinuousCDF, LogNormal, Normal, Uniform};
 
-fn make_digest(values: impl IntoIterator<Item = f32>) -> TensorDigest<f32, monatq::TDigest> {
-    let mut td = TensorDigest::<f32, monatq::TDigest>::new(&[1]);
+fn make_digest(values: impl IntoIterator<Item = f32>) -> TensorDigest<f32> {
+    let mut td = TensorDigest::<f32>::new(&[1]);
     for v in values {
         td.update(&[v]).unwrap();
     }
@@ -73,7 +73,7 @@ fn analyze_binormal() {
 #[test]
 fn analyze_tensor_positions_independently() {
     let cases = family_cases();
-    let mut td = TensorDigest::<_, monatq::TDigest>::new(&[cases.len()]);
+    let mut td = TensorDigest::<f32>::new(&[cases.len()]);
     for i in 0..cases[0].1.len() {
         let row = cases.each_ref().map(|(_, values)| values[i]);
         td.update(&row).unwrap();

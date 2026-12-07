@@ -1,81 +1,24 @@
-use std::marker::PhantomData;
-
 use crate::{
-    BlockConfig, Result, TensorValue,
-    kernels::{self, DigestKernel, RankKnot},
+    BlockConfig, Knot, RankKnotConfig, Result, TensorValue, block::BlockLayout,
+    kernels::rankknot::RankKnotStorage,
 };
 
-/// Operations shared by every kernel-specific storage layout.
-///
-/// This trait is crate-private so storage remains an implementation detail while the
-/// public container can provide one statically dispatched implementation of its common API.
-pub(crate) trait StorageOperations<T: TensorValue>: Sized {
-    fn shape(&self) -> &[usize];
-    fn numel(&self) -> usize;
-    fn block_shape(&self) -> &[usize];
-    fn block_count(&self) -> usize;
-    fn block_config(&self) -> BlockConfig;
-    fn reshape(&mut self, shape: &[usize]) -> Result<()>;
-    fn remap(&mut self, shape: &[usize], blocks: BlockConfig) -> Result<()>;
-    fn permute(&mut self, axes: &[isize]) -> Result<()>;
-    fn total_weight(&self, idx: usize) -> Result<u32>;
-    fn update(&mut self, data: &[T]) -> Result<()>;
-    fn update_batch(&mut self, data: &[T]) -> Result<()>;
-    fn flush(&mut self);
-    fn quantile(&mut self, q: f32) -> Vec<f32>;
-    fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()>;
-    fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>>;
-    fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>>;
-    fn cdf(&mut self, x: f32) -> Vec<f32>;
-    fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>>;
-    fn merge(&mut self, other: &mut Self) -> Result<()>;
-    fn merge_cells(&mut self, indices: &[usize]) -> Result<Self>;
-    fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self>;
-    fn merge_axis(&mut self, axis: isize) -> Result<Self>;
-    fn merge_all(&mut self) -> Result<Self>;
-    fn analyze(&mut self) -> Result<Vec<crate::Distribution>>;
-    fn without_zeros(&mut self) -> Result<Self>;
-    fn to_bytes(&mut self) -> Result<Vec<u8>>
-    where
-        T: serde::Serialize;
-    fn from_bytes(bytes: &[u8]) -> Result<Self>
-    where
-        T: serde::de::DeserializeOwned;
-    fn from_payload(payload: &[u8]) -> Result<Self>
-    where
-        T: serde::de::DeserializeOwned;
-    #[cfg(feature = "visualize")]
-    fn visualize(&mut self) -> Result<()>;
-    #[cfg(feature = "visualize")]
-    fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()>;
-}
-
-/// A tensor-wide approximate quantile digest using the statically selected kernel `K`.
-///
-/// The marker parameter selects a concrete optimized storage layout at compile time; no
-/// runtime enum or dynamic dispatch is used.
-///
-/// `K` defaults to [`RankKnot`], which implements the full contract in 268 bytes of state
-/// per tensor position. Name a kernel explicitly to override it:
+/// A tensor-wide approximate quantile digest backed by RankKnot (268 bytes of state per block).
 ///
 /// ```
-/// use monatq::{TDigest, TensorDigest};
+/// use monatq::TensorDigest;
 ///
-/// let default_kernel = TensorDigest::<f32>::new(&[2, 2]);
-/// let t_digest = TensorDigest::<f32, TDigest>::new(&[2, 2]);
+/// let mut digest = TensorDigest::<f32>::new(&[2, 2]);
+/// digest.update(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+/// assert_eq!(digest.quantile(0.5), vec![1.0, 2.0, 3.0, 4.0]);
 /// ```
 #[repr(transparent)]
-pub struct TensorDigest<T: TensorValue, K: DigestKernel<T> = RankKnot> {
-    storage: <K as kernels::sealed::Kernel<T>>::Storage,
-    marker: PhantomData<(T, K)>,
+pub struct TensorDigest<T: TensorValue> {
+    storage: RankKnotStorage<T>,
 }
 
 /// Reports the tensor geometry only.
-///
-/// Kernel storage is deliberately opaque, but a `Debug` impl is still worth having: without
-/// one, `Result<TensorDigest, _>` cannot be used with `unwrap_err`, `expect_err`, or
-/// `assert_eq!`, which makes fallible APIs awkward to test.
-impl<T: TensorValue, K: DigestKernel<T>> std::fmt::Debug for TensorDigest<T, K> {
+impl<T: TensorValue> std::fmt::Debug for TensorDigest<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TensorDigest")
@@ -85,37 +28,37 @@ impl<T: TensorValue, K: DigestKernel<T>> std::fmt::Debug for TensorDigest<T, K> 
     }
 }
 
-impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
-    /// Construct a tensor digest using the selected kernel's default configuration.
+impl<T: TensorValue> TensorDigest<T> {
+    /// Construct a tensor digest using the default [`RankKnotConfig`].
     pub fn new(shape: &[usize]) -> Self {
-        Self::with_config(shape, K::Config::default())
+        Self::with_config(shape, RankKnotConfig::default())
     }
 
-    /// Construct a tensor digest using an explicit kernel configuration.
-    pub fn with_config(shape: &[usize], config: K::Config) -> Self {
-        Self::from_storage(K::create_storage(shape, config))
+    /// Construct a tensor digest using an explicit [`RankKnotConfig`].
+    pub fn with_config(shape: &[usize], config: RankKnotConfig) -> Self {
+        Self::from_storage(RankKnotStorage::with_config(shape, config))
     }
 
     /// Construct a digest with one-dimensional axis-local groups, selected by size or count.
     /// The axis, the positive size or count, and the resulting layout are validated.
     pub fn with_block_config(
         shape: &[usize],
-        config: K::Config,
+        config: RankKnotConfig,
         blocks: BlockConfig,
     ) -> Result<Self> {
-        K::create_block_storage(shape, config, blocks).map(Self::from_storage)
+        let layout = BlockLayout::new(shape, blocks)?;
+        Ok(Self::from_storage(RankKnotStorage::with_layout(
+            layout, config,
+        )))
     }
 
-    /// Construct a blocked digest with the kernel's default configuration.
+    /// Construct a blocked digest with the default [`RankKnotConfig`].
     pub fn with_blocks(shape: &[usize], blocks: BlockConfig) -> Result<Self> {
-        Self::with_block_config(shape, K::Config::default(), blocks)
+        Self::with_block_config(shape, RankKnotConfig::default(), blocks)
     }
 
-    pub(crate) fn from_storage(storage: <K as kernels::sealed::Kernel<T>>::Storage) -> Self {
-        Self {
-            storage,
-            marker: PhantomData,
-        }
+    pub(crate) fn from_storage(storage: RankKnotStorage<T>) -> Self {
+        Self { storage }
     }
 
     /// Shape of the tensors accepted by [`Self::update`], as passed at construction.
@@ -150,17 +93,52 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
         self.storage.block_config()
     }
 
+    /// Active [`RankKnotConfig`] for this digest.
+    pub fn config(&self) -> &RankKnotConfig {
+        self.storage.config()
+    }
+
+    /// Number of accepted samples, including samples flushed for this query.
+    pub fn sample_count(&mut self) -> u64 {
+        self.flush();
+        self.storage.sample_count()
+    }
+
+    /// Minimum for each statistical block, in compact row-major order.
+    pub fn min(&mut self) -> Vec<f32> {
+        self.storage.min()
+    }
+
+    /// Maximum for each statistical block, in compact row-major order.
+    pub fn max(&mut self) -> Vec<f32> {
+        self.storage.max()
+    }
+
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_min(&mut self, idx: usize) -> Result<f32> {
+        crate::error::check_index(idx, self.block_count())?;
+        Ok(self.storage.cell_min(idx))
+    }
+
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_max(&mut self, idx: usize) -> Result<f32> {
+        crate::error::check_index(idx, self.block_count())?;
+        Ok(self.storage.cell_max(idx))
+    }
+
+    /// Return the active weighted support knots for one atomic block in ascending value order.
+    ///
+    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
+    pub fn cell_knots(&mut self, idx: usize) -> Result<Vec<Knot>> {
+        crate::error::check_index(idx, self.block_count())?;
+        Ok(self.storage.cell_knots(idx))
+    }
+
     /// Change the tensor shape accepted by [`Self::update`], keeping the current block grouping.
     ///
     /// Each block's full summary stays where it is, and observations still waiting in the
     /// input buffer stay with the elements they already describe. Nothing is flushed or
     /// recompressed. On failure the digest is left unchanged.
-    ///
-    /// `shape` must have the same number of elements. An elementwise digest accepts any such
-    /// shape. A blocked digest is updated only when every pooled block still covers exactly
-    /// the same elements; a layout that would split a pooled block is rejected because those
-    /// observations can no longer be separated. See [`Self::remap`] to change the grouping as
-    /// well.
     ///
     /// ```
     /// use monatq::TensorDigest;
@@ -179,26 +157,11 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     ///
     /// Preservation rules match [`Self::reshape`]: full per-block state and pending
     /// observations both survive, and a rejected call does not modify the digest.
-    /// Elementwise digests accept any elementwise target with the same element count.
-    /// A target that would split a pooled block, or combine blocks that are still tracked
-    /// separately, is rejected with [`crate::Error::IncompatibleLayout`].
     pub fn remap(&mut self, shape: &[usize], blocks: BlockConfig) -> Result<()> {
         self.storage.remap(shape, blocks)
     }
 
     /// Reorder the tensor axes, like numpy's `transpose(axes)` or torch's `permute(*dims)`.
-    ///
-    /// Axis `i` of the new shape is axis `axes[i]` of the current one, so [`Self::update`]
-    /// afterwards takes tensors in the permuted layout. `axes` must name every axis exactly
-    /// once; negative axes count from the end. Unlike [`Self::reshape`], this moves elements,
-    /// so every element's history travels with it: the digest at new index `(j0, j1, ...)` is
-    /// the one that was at the old index whose coordinate along axis `axes[i]` is `ji`.
-    ///
-    /// A block grouping follows its axis, so blocked digests are never rejected: each block
-    /// keeps covering the same elements, and [`Self::block_shape`] is permuted the same way
-    /// as the tensor shape. Observations still waiting in the input buffer are reordered with
-    /// the elements they describe. Nothing is flushed or recompressed. Invalid `axes` fail
-    /// with [`crate::Error::InvalidConfig`] and leave the digest unchanged.
     ///
     /// ```
     /// use monatq::TensorDigest;
@@ -223,8 +186,8 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     /// Add one row-major tensor sample.
     ///
     /// Fails with [`crate::Error::ShapeMismatch`] if `data` does not have exactly
-    /// [`Self::numel`] elements, or [`crate::Error::InvalidInput`] if [`RankKnot`] receives a
-    /// `NaN` value. The digest is left untouched on error.
+    /// [`Self::numel`] elements, or [`crate::Error::InvalidInput`] if `data` contains a `NaN`
+    /// value. The digest is left untouched on error.
     pub fn update(&mut self, data: &[T]) -> Result<()> {
         self.storage.update(data)
     }
@@ -232,14 +195,12 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     /// Add a contiguous batch of `N` row-major tensor samples (`data.len() == N * numel()`).
     ///
     /// Fails with [`crate::Error::ShapeMismatch`] if `data.len()` is not a multiple of
-    /// [`Self::numel`], or [`crate::Error::InvalidInput`] if [`RankKnot`] receives a `NaN`
-    /// value. When the batch is at least as large as the internal row buffer, it is
-    /// compressed directly without copying into the row buffer.
+    /// [`Self::numel`], or [`crate::Error::InvalidInput`] if `data` contains a `NaN` value.
     pub fn update_batch(&mut self, data: &[T]) -> Result<()> {
         self.storage.update_batch(data)
     }
 
-    /// Flush buffered samples into the kernel storage.
+    /// Flush buffered samples into storage.
     pub fn flush(&mut self) {
         self.storage.flush()
     }
@@ -328,7 +289,7 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
 
     /// Return a copy with values centered at zero removed.
     pub fn without_zeros(&mut self) -> Result<Self> {
-        self.storage.without_zeros().map(Self::from_storage)
+        Ok(Self::from_storage(self.storage.without_zeros()))
     }
 
     /// Serialize this digest.
@@ -353,7 +314,7 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     where
         T: serde::de::DeserializeOwned,
     {
-        <K::Storage as StorageOperations<T>>::from_bytes(bytes).map(Self::from_storage)
+        RankKnotStorage::from_bytes(bytes).map(Self::from_storage)
     }
 
     /// Load a digest from a file.
@@ -369,7 +330,7 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     where
         T: serde::de::DeserializeOwned,
     {
-        <K::Storage as StorageOperations<T>>::from_payload(payload).map(Self::from_storage)
+        RankKnotStorage::from_payload(payload).map(Self::from_storage)
     }
 
     #[cfg(feature = "visualize")]
@@ -380,47 +341,5 @@ impl<T: TensorValue, K: DigestKernel<T>> TensorDigest<T, K> {
     #[cfg(feature = "visualize")]
     pub fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
         self.storage.visualize_until(stop)
-    }
-}
-
-impl<T: TensorValue> TensorDigest<T, RankKnot> {
-    /// Number of accepted samples, including samples flushed for this query.
-    pub fn sample_count(&mut self) -> u64 {
-        self.flush();
-        self.storage.sample_count()
-    }
-
-    pub fn config(&self) -> &crate::RankKnotConfig {
-        self.storage.config()
-    }
-
-    /// Minimum for each statistical block, in compact row-major order.
-    pub fn min(&mut self) -> Vec<f32> {
-        self.storage.min()
-    }
-
-    /// Maximum for each statistical block, in compact row-major order.
-    pub fn max(&mut self) -> Vec<f32> {
-        self.storage.max()
-    }
-
-    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_min(&mut self, idx: usize) -> Result<f32> {
-        crate::error::check_index(idx, self.block_count())?;
-        Ok(self.storage.cell_min(idx))
-    }
-
-    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_max(&mut self, idx: usize) -> Result<f32> {
-        crate::error::check_index(idx, self.block_count())?;
-        Ok(self.storage.cell_max(idx))
-    }
-
-    /// Return the active weighted support knots for one atomic block in ascending value order.
-    ///
-    /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_knots(&mut self, idx: usize) -> Result<Vec<crate::Knot>> {
-        crate::error::check_index(idx, self.block_count())?;
-        Ok(self.storage.cell_knots(idx))
     }
 }

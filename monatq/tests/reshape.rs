@@ -1,10 +1,7 @@
 //! Reshape and remap keep full block state, including rows still waiting to be compressed.
-use monatq::{
-    BlockConfig, DigestKernel, Error, RankKnot, RankKnotConfig, TDigest, TDigestConfig,
-    TensorDigest,
-};
+use monatq::{BlockConfig, Error, RankKnotConfig, TensorDigest};
 
-fn rankknot_blocks(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32, RankKnot> {
+fn blocked(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32> {
     TensorDigest::with_block_config(
         shape,
         RankKnotConfig { buffer_capacity: 8 },
@@ -13,19 +10,7 @@ fn rankknot_blocks(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32, Ra
     .unwrap()
 }
 
-fn tdigest_blocks(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32, TDigest> {
-    TensorDigest::with_block_config(
-        shape,
-        TDigestConfig {
-            compression: 20,
-            buffer_capacity: Some(8),
-        },
-        blocks,
-    )
-    .unwrap()
-}
-
-fn elementwise_reshape_keeps_observations<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn elementwise_reshape_keeps_observations(mut digest: TensorDigest<f32>) {
     let sample = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     digest.update(&sample).unwrap();
     digest.reshape(&[3, 2]).unwrap();
@@ -57,21 +42,14 @@ fn elementwise_reshape_keeps_observations<K: DigestKernel<f32>>(mut digest: Tens
 }
 
 #[test]
-fn elementwise_reshape_keeps_observations_on_both_kernels() {
-    elementwise_reshape_keeps_observations(TensorDigest::<f32, RankKnot>::with_config(
+fn elementwise_reshape_keeps_observations_test() {
+    elementwise_reshape_keeps_observations(TensorDigest::<f32>::with_config(
         &[2, 3],
         RankKnotConfig { buffer_capacity: 8 },
     ));
-    elementwise_reshape_keeps_observations(TensorDigest::<f32, TDigest>::with_config(
-        &[2, 3],
-        TDigestConfig {
-            compression: 20,
-            buffer_capacity: Some(8),
-        },
-    ));
 }
 
-fn compatible_blocks_keep_their_pools<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn compatible_blocks_keep_their_pools(mut digest: TensorDigest<f32>) {
     let sample: Vec<f32> = (0..16).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     assert_eq!(digest.block_shape(), &[2, 2]);
@@ -105,15 +83,11 @@ fn compatible_blocks_keep_their_pools<K: DigestKernel<f32>>(mut digest: TensorDi
 }
 
 #[test]
-fn compatible_blocks_keep_their_pools_on_both_kernels() {
-    compatible_blocks_keep_their_pools(rankknot_blocks(
-        &[2, 8],
-        BlockConfig::block_size(4, -1),
-    ));
-    compatible_blocks_keep_their_pools(tdigest_blocks(&[2, 8], BlockConfig::block_size(4, -1)));
+fn compatible_blocks_keep_their_pools_test() {
+    compatible_blocks_keep_their_pools(blocked(&[2, 8], BlockConfig::block_size(4, -1)));
 }
 
-fn missing_axis_stays_invalid_config<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn missing_axis_stays_invalid_config(mut digest: TensorDigest<f32>) {
     digest
         .update(&(0..16).map(|value| value as f32).collect::<Vec<_>>())
         .unwrap();
@@ -133,11 +107,10 @@ fn missing_axis_stays_invalid_config<K: DigestKernel<f32>>(mut digest: TensorDig
 
 #[test]
 fn a_missing_grouping_axis_is_invalid_config() {
-    missing_axis_stays_invalid_config(rankknot_blocks(&[2, 8], BlockConfig::block_size(4, 1)));
-    missing_axis_stays_invalid_config(tdigest_blocks(&[2, 8], BlockConfig::block_size(4, 1)));
+    missing_axis_stays_invalid_config(blocked(&[2, 8], BlockConfig::block_size(4, 1)));
 }
 
-fn merging_separate_blocks_is_rejected<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn merging_separate_blocks_is_rejected(mut digest: TensorDigest<f32>) {
     let sample: Vec<f32> = (0..8).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     let error = digest
@@ -154,20 +127,13 @@ fn merging_separate_blocks_is_rejected<K: DigestKernel<f32>>(mut digest: TensorD
 
 #[test]
 fn remap_rejects_merging_distinct_blocks() {
-    merging_separate_blocks_is_rejected(TensorDigest::<f32, RankKnot>::with_config(
+    merging_separate_blocks_is_rejected(TensorDigest::<f32>::with_config(
         &[8],
         RankKnotConfig { buffer_capacity: 8 },
     ));
-    merging_separate_blocks_is_rejected(TensorDigest::<f32, TDigest>::with_config(
-        &[8],
-        TDigestConfig {
-            compression: 20,
-            buffer_capacity: Some(8),
-        },
-    ));
 }
 
-fn crossed_axes_are_rejected<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn crossed_axes_are_rejected(mut digest: TensorDigest<f32>) {
     digest
         .update(&(0..8).map(|value| value as f32).collect::<Vec<_>>())
         .unwrap();
@@ -184,8 +150,7 @@ fn crossed_axes_are_rejected<K: DigestKernel<f32>>(mut digest: TensorDigest<f32,
 
 #[test]
 fn remap_rejects_a_grouping_that_cuts_across_existing_pools() {
-    crossed_axes_are_rejected(rankknot_blocks(&[2, 4], BlockConfig::block_size(2, 0)));
-    crossed_axes_are_rejected(tdigest_blocks(&[2, 4], BlockConfig::block_size(2, 0)));
+    crossed_axes_are_rejected(blocked(&[2, 4], BlockConfig::block_size(2, 0)));
 }
 
 #[test]
@@ -197,7 +162,7 @@ fn scalar_and_empty_shapes_reshape() {
     assert_eq!(scalar.numel(), 1);
     assert_eq!(scalar.quantile(0.5), vec![7.0]);
 
-    let mut empty = TensorDigest::<f32, TDigest>::new(&[0, 4]);
+    let mut empty = TensorDigest::<f32>::new(&[0, 4]);
     empty.update(&[]).unwrap();
     empty.reshape(&[2, 0, 3]).unwrap();
     assert_eq!(empty.shape(), &[2, 0, 3]);

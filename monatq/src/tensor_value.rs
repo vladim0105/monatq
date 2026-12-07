@@ -1,6 +1,6 @@
 /// Trait for types that can be stored in a `TensorDigest`.
 ///
-/// T-Digest centroids and weights always stay `f32` (algorithm requirement).
+/// RankKnot knots and weights always stay `f32` (algorithm requirement).
 /// This trait provides the conversion needed when incoming values are consumed
 /// during `compress()`.
 pub trait TensorValue: Copy + Send + Sync + 'static + PartialOrd {

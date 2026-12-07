@@ -1,4 +1,4 @@
-use monatq::{RankKnot, RankKnotConfig, TensorDigest};
+use monatq::{RankKnotConfig, TensorDigest};
 
 /// Tie-aware rank error of `estimate` as an answer for probability `q`, measured against the
 /// exact sorted population. A value lying inside a CDF jump is a valid generalized quantile
@@ -45,7 +45,7 @@ fn merge_fidelity(
     mut draw: impl FnMut(&mut Rng, usize) -> f32,
 ) -> ((f64, f64), (f64, f64)) {
     let mut rng = Rng(0x243f_6a88_85a3_08d3);
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[channels]);
+    let mut digest = TensorDigest::<f32>::new(&[channels]);
     let mut truth = Vec::with_capacity(channels * rows);
     for _ in 0..rows {
         let sample = (0..channels).map(|c| draw(&mut rng, c)).collect::<Vec<_>>();
@@ -54,7 +54,7 @@ fn merge_fidelity(
     }
     truth.sort_unstable_by(f32::total_cmp);
 
-    let mut pooled = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut pooled = TensorDigest::<f32>::new(&[1]);
     for &value in &truth {
         pooled.update(&[value]).unwrap();
     }
@@ -82,8 +82,8 @@ fn merge_fidelity(
     )
 }
 
-fn digest(values: &[f32]) -> TensorDigest<f32, RankKnot> {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[1]);
+fn digest(values: &[f32]) -> TensorDigest<f32> {
+    let mut digest = TensorDigest::<f32>::new(&[1]);
     for &value in values {
         digest.update(&[value]).unwrap();
     }
@@ -92,7 +92,7 @@ fn digest(values: &[f32]) -> TensorDigest<f32, RankKnot> {
 
 #[test]
 fn merge_cells_unions_support_and_extrema() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[3]);
+    let mut digest = TensorDigest::<f32>::new(&[3]);
     for i in 0..5_000 {
         let x = i as f32 / 5_000.0;
         digest.update(&[x, x + 1.0, -100.0 * x]).unwrap();
@@ -118,7 +118,7 @@ fn merge_cells_unions_support_and_extrema() {
 
 #[test]
 fn merge_cells_of_nothing_is_empty() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut digest = TensorDigest::<f32>::new(&[2]);
     digest.update(&[1.0, 2.0]).unwrap();
     let mut merged = digest.merge_cells(&[]).unwrap();
     assert_eq!(merged.sample_count(), 0);
@@ -251,7 +251,7 @@ fn merging_preserves_discrete_levels_exactly() {
 #[test]
 fn merge_cells_tracks_only_the_selected_population() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[4]);
+    let mut digest = TensorDigest::<f32>::new(&[4]);
     let mut truth = Vec::new();
     for _ in 0..4_000 {
         let sample = [
@@ -290,7 +290,7 @@ fn merge_cells_tracks_only_the_selected_population() {
 
 #[test]
 fn merge_channels_pools_only_the_selected_channels() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[3, 2, 2]);
+    let mut digest = TensorDigest::<f32>::new(&[3, 2, 2]);
     for i in 0..2_000 {
         let x = i as f32 / 2_000.0;
         digest
@@ -322,7 +322,7 @@ fn merge_channels_pools_only_the_selected_channels() {
 
 #[test]
 fn merged_digests_keep_accepting_updates() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut digest = TensorDigest::<f32>::new(&[2]);
     for i in 0..1_000 {
         digest.update(&[i as f32, i as f32]).unwrap();
     }
@@ -339,13 +339,13 @@ fn merged_digests_keep_accepting_updates() {
 
 #[test]
 fn default_buffer_capacity_is_16() {
-    let digest = TensorDigest::<f32, RankKnot>::new(&[17]);
+    let digest = TensorDigest::<f32>::new(&[17]);
     assert_eq!(digest.config().buffer_capacity, 16);
 }
 
 #[test]
 fn empty_and_nan_queries_match_backend_conventions() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut digest = TensorDigest::<f32>::new(&[2]);
     assert_eq!(digest.quantile(0.5), vec![0.0, 0.0]);
     digest.update(&[1.0, 2.0]).unwrap();
     assert!(digest.quantile(f32::NAN).iter().all(|value| value.is_nan()));
@@ -354,7 +354,7 @@ fn empty_and_nan_queries_match_backend_conventions() {
 #[test]
 fn partial_and_full_buffers_are_flushed_without_loss() {
     let config = RankKnotConfig { buffer_capacity: 4 };
-    let mut digest = TensorDigest::<f32, RankKnot>::with_config(&[2], config);
+    let mut digest = TensorDigest::<f32>::with_config(&[2], config);
     for i in 0..11 {
         digest.update(&[i as f32, (100 + i) as f32]).unwrap();
     }
@@ -379,7 +379,7 @@ fn endpoint_queries_use_exact_extrema_after_compression() {
 
 #[test]
 fn retained_ties_cover_their_interior_rank_interval() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut digest = TensorDigest::<f32>::new(&[1]);
     for i in 0..2_000 {
         digest
             .update(&[if i < 1_200 { 7.0 } else { 10.0 + i as f32 }])
@@ -392,7 +392,7 @@ fn retained_ties_cover_their_interior_rank_interval() {
 
 #[test]
 fn quantile_curve_is_monotone() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut digest = TensorDigest::<f32>::new(&[1]);
     let mut state = 0x1234_5678_u32;
     for _ in 0..20_000 {
         state ^= state << 13;
@@ -409,7 +409,7 @@ fn quantile_curve_is_monotone() {
 
 #[test]
 fn infinities_remain_pure_and_do_not_poison_finite_estimates() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut digest = TensorDigest::<f32>::new(&[1]);
     for i in 0..10_000 {
         let value = match i % 100 {
             0 => f32::NEG_INFINITY,
@@ -427,7 +427,7 @@ fn infinities_remain_pure_and_do_not_poison_finite_estimates() {
 
 #[test]
 fn signed_zero_extrema_and_ties_are_deterministic() {
-    let mut digest = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut digest = TensorDigest::<f32>::new(&[1]);
     for i in 0..1_000 {
         digest
             .update(&[if i % 2 == 0 { -0.0 } else { 0.0 }])
@@ -442,7 +442,7 @@ fn signed_zero_extrema_and_ties_are_deterministic() {
 #[test]
 fn constant_state_preserves_mass_and_value_across_many_flushes() {
     let config = RankKnotConfig { buffer_capacity: 3 };
-    let mut digest = TensorDigest::<f32, RankKnot>::with_config(&[1], config);
+    let mut digest = TensorDigest::<f32>::with_config(&[1], config);
     for _ in 0..10_001 {
         digest.update(&[42.25]).unwrap();
     }
@@ -454,7 +454,7 @@ fn constant_state_preserves_mass_and_value_across_many_flushes() {
 
 #[test]
 fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
-    let mut original = TensorDigest::<f32, RankKnot>::new(&[2, 3]);
+    let mut original = TensorDigest::<f32>::new(&[2, 3]);
     let mut rng = Rng(0xcafe_f00d_1234_5678);
     for _ in 0..5_000 {
         original
@@ -475,7 +475,7 @@ fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
 
     let bytes = original.to_bytes().expect("serialization failed");
     let mut loaded =
-        TensorDigest::<f32, RankKnot>::from_bytes(&bytes).expect("deserialization failed");
+        TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
 
     assert_eq!(loaded.shape(), original.shape());
     assert_eq!(loaded.block_count(), original.block_count());
@@ -491,12 +491,12 @@ fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
 #[test]
 fn snapshot_roundtrip_survives_a_file_and_keeps_accepting_updates() {
     let path = std::env::temp_dir().join(format!("monatq_rankknot_{}.bin", std::process::id()));
-    let mut original = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut original = TensorDigest::<f32>::new(&[1]);
     for i in 0..1_000 {
         original.update(&[i as f32]).unwrap();
     }
     original.save(&path).expect("save failed");
-    let mut loaded = TensorDigest::<f32, RankKnot>::load(&path).expect("load failed");
+    let mut loaded = TensorDigest::<f32>::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
 
     assert_eq!(loaded.quantile(0.5), original.quantile(0.5));
@@ -512,38 +512,30 @@ fn snapshot_roundtrip_survives_a_file_and_keeps_accepting_updates() {
 
 #[test]
 fn empty_digest_roundtrips() {
-    let mut original = TensorDigest::<f32, RankKnot>::new(&[4]);
+    let mut original = TensorDigest::<f32>::new(&[4]);
     let bytes = original.to_bytes().expect("serialization failed");
     let mut loaded =
-        TensorDigest::<f32, RankKnot>::from_bytes(&bytes).expect("deserialization failed");
+        TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
     assert_eq!(loaded.sample_count(), 0);
     assert_eq!(loaded.quantile(0.5), vec![0.0; 4]);
 }
 
 #[test]
-fn a_rankknot_snapshot_is_never_misread_as_a_tdigest() {
-    let mut original = TensorDigest::<f32, RankKnot>::new(&[1]);
+fn untyped_loader_detects_rankknot_snapshot() {
+    let mut original = TensorDigest::<f32>::new(&[1]);
     for i in 0..500 {
         original.update(&[i as f32]).unwrap();
     }
     let bytes = original.to_bytes().expect("serialization failed");
 
-    // The untyped loader detects the kernel from the leading tag, so it opens this as a
-    // RankKnot digest rather than misparsing it as a t-digest.
     let loaded = monatq::from_bytes(&bytes).expect("kernel detection failed");
     assert_eq!(loaded.kernel_name(), "RankKnot");
     assert_eq!(loaded.dtype_name(), "f32");
-
-    // Asking the t-digest loader directly is still an error: detection is a convenience, not
-    // a licence to reinterpret one kernel's state as another's.
-    let error = TensorDigest::<f32, monatq::TDigest>::from_bytes(&bytes)
-        .expect_err("a RankKnot snapshot must not load as a t-digest");
-    assert!(error.is_invalid_snapshot(), "unexpected error: {error}");
 }
 
 #[test]
 fn truncated_and_empty_snapshots_are_rejected() {
-    let mut original = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut original = TensorDigest::<f32>::new(&[1]);
     for i in 0..500 {
         original.update(&[i as f32]).unwrap();
     }
@@ -554,7 +546,7 @@ fn truncated_and_empty_snapshots_are_rejected() {
         &bytes[..bytes.len() / 2],
         &bytes[..bytes.len() - 1],
     ] {
-        let error = TensorDigest::<f32, RankKnot>::from_bytes(candidate)
+        let error = TensorDigest::<f32>::from_bytes(candidate)
             .expect_err("damaged snapshot must not load");
         assert!(error.is_invalid_snapshot(), "unexpected error: {error}");
     }
@@ -562,8 +554,8 @@ fn truncated_and_empty_snapshots_are_rejected() {
 
 // --- i32 element support -------------------------------------------------------------
 
-fn i32_digest(values: &[i32]) -> TensorDigest<i32, RankKnot> {
-    let mut td = TensorDigest::<i32, RankKnot>::new(&[1]);
+fn i32_digest(values: &[i32]) -> TensorDigest<i32> {
+    let mut td = TensorDigest::<i32>::new(&[1]);
     for &value in values {
         td.update(&[value]).unwrap();
     }
@@ -593,7 +585,7 @@ fn i32_tensors_are_summarised_and_report_exact_extrema() {
 
 #[test]
 fn i32_digests_merge_and_round_trip_like_f32_ones() {
-    let mut td = TensorDigest::<i32, RankKnot>::new(&[4]);
+    let mut td = TensorDigest::<i32>::new(&[4]);
     for step in 0..200_i32 {
         td.update(&[step, step * 2, -step, 7]).unwrap();
     }
@@ -604,7 +596,7 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
     assert_eq!(merged.sample_count(), 800);
 
     let bytes = td.to_bytes().unwrap();
-    let mut restored = TensorDigest::<i32, RankKnot>::from_bytes(&bytes).unwrap();
+    let mut restored = TensorDigest::<i32>::from_bytes(&bytes).unwrap();
     assert_eq!(restored.shape(), td.shape());
     assert_eq!(restored.sample_count(), td.sample_count());
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -614,13 +606,13 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
 
 #[test]
 fn an_i32_snapshot_is_not_loadable_as_f32() {
-    let mut td = TensorDigest::<i32, RankKnot>::new(&[2]);
+    let mut td = TensorDigest::<i32>::new(&[2]);
     td.update(&[1, 2]).unwrap();
     let bytes = td.to_bytes().unwrap();
 
     // The dtype tag is what stops this; without it the payload would decode into a digest
     // whose knots happen to be structurally valid and silently wrong.
-    let error = TensorDigest::<f32, RankKnot>::from_bytes(&bytes)
+    let error = TensorDigest::<f32>::from_bytes(&bytes)
         .expect_err("an i32 snapshot must not load as f32");
     assert!(error.is_invalid_snapshot(), "unexpected error: {error}");
     assert!(error.to_string().contains("dtype mismatch"), "{error}");
@@ -650,7 +642,7 @@ fn i32_values_beyond_the_f32_mantissa_lose_exactness() {
 fn nan_update_is_rejected_without_mutating_digest() {
     for capacity in [0, 16] {
         let mut td =
-            TensorDigest::<f32, RankKnot>::with_config(&[3], RankKnotConfig { buffer_capacity: capacity });
+            TensorDigest::<f32>::with_config(&[3], RankKnotConfig { buffer_capacity: capacity });
         td.update(&[1.0, 2.0, 3.0]).unwrap();
         let err = td
             .update(&[4.0, f32::NAN, 6.0])
@@ -666,7 +658,7 @@ fn nan_update_is_rejected_without_mutating_digest() {
 #[test]
 fn quantiles_single_pass_matches_scalar_quantile_calls() {
     let mut rng = Rng(0x1357_9bdf_2468_ace0);
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[128]);
+    let mut td = TensorDigest::<f32>::new(&[128]);
     for _ in 0..200 {
         let row: Vec<f32> = (0..128).map(|_| rng.normal()).collect();
         td.update(&row).unwrap();

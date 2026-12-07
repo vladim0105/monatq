@@ -1,11 +1,11 @@
 //! The error surface itself: messages, classification, and the source chain.
-use monatq::{Error, RankKnot, TensorDigest};
+use monatq::{Error, TensorDigest};
 use std::error::Error as _;
 
 #[test]
 fn display_does_not_repeat_the_source() {
     // A genuine I/O failure keeps its cause in `source()`, not in `Display`.
-    let error = TensorDigest::<f32, monatq::TDigest>::load("/nonexistent/monatq/path.bin")
+    let error = TensorDigest::<f32>::load("/nonexistent/monatq/path.bin")
         .expect_err("missing file must fail");
     let message = error.to_string();
     let source = error.source().expect("io errors carry a cause").to_string();
@@ -20,7 +20,7 @@ fn display_does_not_repeat_the_source() {
 
 #[test]
 fn malformed_bytes_are_snapshot_errors_not_io_errors() {
-    let error = TensorDigest::<f32, RankKnot>::from_bytes(&[9, 9, 9]).expect_err("must fail");
+    let error = TensorDigest::<f32>::from_bytes(&[9, 9, 9]).expect_err("must fail");
     assert!(error.is_invalid_snapshot(), "unexpected error: {error}");
     // The bytes were read fine; nothing about this is an I/O condition.
     assert_eq!(error.io_kind(), None);
@@ -64,7 +64,7 @@ fn errors_convert_into_io_errors_for_io_shaped_callers() {
     .into();
     assert_eq!(converted.kind(), std::io::ErrorKind::InvalidInput);
 
-    let snapshot_error: std::io::Error = TensorDigest::<f32, RankKnot>::from_bytes(&[9, 9, 9])
+    let snapshot_error: std::io::Error = TensorDigest::<f32>::from_bytes(&[9, 9, 9])
         .err()
         .unwrap()
         .into();

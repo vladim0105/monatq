@@ -6,8 +6,7 @@ use crate::{
     Result, TensorValue,
     block::BlockLayout,
     error::{check_index, check_sample_len},
-    kernels::{DigestKernel, RankKnot, RankKnotConfig, sealed},
-    tensor_digest::StorageOperations,
+    kernels::RankKnotConfig,
 };
 
 pub const RANK_KNOT_K: usize = 32;
@@ -964,43 +963,24 @@ fn population_weight(count: u32, observation_weight: u64, count_total: u64) -> u
     (u128::from(count) * u128::from(observation_weight) / u128::from(count_total)) as u64
 }
 
-impl<T: TensorValue> sealed::Kernel<T> for RankKnot {
-    type Storage = RankKnotStorage<T>;
-
-    fn create_storage(shape: &[usize], config: <Self as DigestKernel<T>>::Config) -> Self::Storage {
-        RankKnotStorage::with_config(shape, config)
-    }
-
-    fn create_storage_with_layout(
-        layout: BlockLayout,
-        config: <Self as DigestKernel<T>>::Config,
-    ) -> Self::Storage {
-        RankKnotStorage::with_layout(layout, config)
-    }
-}
-
-impl<T: TensorValue> DigestKernel<T> for RankKnot {
-    type Config = RankKnotConfig;
-}
-
-impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
-    fn shape(&self) -> &[usize] {
+impl<T: TensorValue> RankKnotStorage<T> {
+    pub(crate) fn shape(&self) -> &[usize] {
         self.layout.input_shape()
     }
-    fn numel(&self) -> usize {
+    pub(crate) fn numel(&self) -> usize {
         self.layout.input_numel()
     }
-    fn block_shape(&self) -> &[usize] {
+    pub(crate) fn block_shape(&self) -> &[usize] {
         self.layout.shape()
     }
-    fn block_count(&self) -> usize {
+    pub(crate) fn block_count(&self) -> usize {
         self.layout.block_count()
     }
-    fn block_config(&self) -> crate::BlockConfig {
+    pub(crate) fn block_config(&self) -> crate::BlockConfig {
         self.layout.config()
     }
 
-    fn reshape(&mut self, shape: &[usize]) -> Result<()> {
+    pub(crate) fn reshape(&mut self, shape: &[usize]) -> Result<()> {
         let change = self
             .layout
             .retarget(shape, self.layout.config(), "reshape")?;
@@ -1008,24 +988,24 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(())
     }
 
-    fn remap(&mut self, shape: &[usize], blocks: crate::BlockConfig) -> Result<()> {
+    pub(crate) fn remap(&mut self, shape: &[usize], blocks: crate::BlockConfig) -> Result<()> {
         let change = self.layout.retarget(shape, blocks, "remap")?;
         self.apply_layout(change);
         Ok(())
     }
 
-    fn permute(&mut self, axes: &[isize]) -> Result<()> {
+    pub(crate) fn permute(&mut self, axes: &[isize]) -> Result<()> {
         let change = self.layout.permute(axes)?;
         self.apply_layout(change);
         Ok(())
     }
 
-    fn total_weight(&self, idx: usize) -> Result<u32> {
+    pub(crate) fn total_weight(&self, idx: usize) -> Result<u32> {
         check_index(idx, self.layout.block_count())?;
         Ok(self.observation_weight(idx).min(u64::from(u32::MAX)) as u32)
     }
 
-    fn update(&mut self, data: &[T]) -> Result<()> {
+    pub(crate) fn update(&mut self, data: &[T]) -> Result<()> {
         let input_numel = self.layout.input_numel();
         check_sample_len(data.len(), input_numel)?;
         if T::contains_nan(data) {
@@ -1056,7 +1036,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(())
     }
 
-    fn update_batch(&mut self, data: &[T]) -> Result<()> {
+    pub(crate) fn update_batch(&mut self, data: &[T]) -> Result<()> {
         let input_numel = self.layout.input_numel();
         if input_numel == 0 {
             return check_sample_len(data.len(), 0);
@@ -1129,7 +1109,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(())
     }
 
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.n_buffered == 0 {
             return;
         }
@@ -1144,7 +1124,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         self.n_buffered = 0;
     }
 
-    fn quantile(&mut self, q: f32) -> Vec<f32> {
+    pub(crate) fn quantile(&mut self, q: f32) -> Vec<f32> {
         self.flush();
         self.states
             .par_iter()
@@ -1153,7 +1133,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
             .collect()
     }
 
-    fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
+    pub(crate) fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
         check_sample_len(out.len(), self.states.len())?;
         self.flush();
         out.par_iter_mut()
@@ -1163,7 +1143,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(())
     }
 
-    fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
+    pub(crate) fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
         self.flush();
         if qs.is_empty() {
             return Vec::new();
@@ -1173,8 +1153,6 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         }
         let n_states = self.states.len();
         let n_qs = qs.len();
-        // Evaluate all requested probabilities for each state in a single parallel pass so
-        // every 272-byte state is streamed from memory once and `count_total` is computed once.
         let mut per_state = vec![0.0_f32; n_states * n_qs];
         per_state
             .par_chunks_mut(n_qs)
@@ -1193,7 +1171,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         results
     }
 
-    fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
         self.flush();
         let mut out = vec![0.0_f32; qs.len()];
@@ -1201,7 +1179,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
         Ok(out)
     }
 
-    fn cdf(&mut self, x: f32) -> Vec<f32> {
+    pub(crate) fn cdf(&mut self, x: f32) -> Vec<f32> {
         self.flush();
         self.states
             .par_iter()
@@ -1210,7 +1188,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
             .collect()
     }
 
-    fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
         self.flush();
         let state = &self.states[idx];
@@ -1224,27 +1202,7 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
             .collect())
     }
 
-    fn merge(&mut self, other: &mut Self) -> Result<()> {
-        RankKnotStorage::merge(self, other)
-    }
-
-    fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
-        RankKnotStorage::merge_cells(self, indices)
-    }
-
-    fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
-        RankKnotStorage::merge_channels(self, channel_indices)
-    }
-
-    fn merge_axis(&mut self, axis: isize) -> Result<Self> {
-        RankKnotStorage::merge_axis(self, axis)
-    }
-
-    fn merge_all(&mut self) -> Result<Self> {
-        RankKnotStorage::merge_all(self)
-    }
-
-    fn analyze(&mut self) -> Result<Vec<crate::Distribution>> {
+    pub(crate) fn analyze(&mut self) -> Result<Vec<crate::Distribution>> {
         self.flush();
         Ok(self
             .states
@@ -1260,38 +1218,13 @@ impl<T: TensorValue> StorageOperations<T> for RankKnotStorage<T> {
             .collect())
     }
 
-    fn without_zeros(&mut self) -> Result<Self> {
-        Ok(RankKnotStorage::without_zeros(self))
-    }
-
-    fn to_bytes(&mut self) -> Result<Vec<u8>>
-    where
-        T: serde::Serialize,
-    {
-        RankKnotStorage::to_bytes(self)
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Result<Self>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        RankKnotStorage::from_bytes(bytes)
-    }
-
-    fn from_payload(payload: &[u8]) -> Result<Self>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        RankKnotStorage::from_payload(payload)
-    }
-
     #[cfg(feature = "visualize")]
-    fn visualize(&mut self) -> Result<()> {
+    pub(crate) fn visualize(&mut self) -> Result<()> {
         crate::server::serve(self)
     }
 
     #[cfg(feature = "visualize")]
-    fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+    pub(crate) fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
         crate::server::serve_until(self, stop)
     }
 }
@@ -2371,7 +2304,7 @@ mod tests {
         assert!((0..6).all(|i| storage.observation_weight(i) == 0));
         let pending = storage.row_buffer.clone();
 
-        StorageOperations::reshape(&mut storage, &[3, 2]).unwrap();
+        storage.reshape(&[3, 2]).unwrap();
         assert_eq!(storage.layout.input_shape(), &[3, 2]);
         assert_eq!(storage.n_buffered, 1);
         assert_eq!(storage.row_buffer, pending);
@@ -2386,7 +2319,7 @@ mod tests {
         assert_eq!(blocked.n_buffered, 1);
         let pooled_pending = blocked.row_buffer.clone();
         let weights: Vec<u64> = (0..4).map(|i| blocked.observation_weight(i)).collect();
-        StorageOperations::reshape(&mut blocked, &[4, 4]).unwrap();
+        blocked.reshape(&[4, 4]).unwrap();
         assert_eq!(blocked.layout.input_shape(), &[4, 4]);
         assert_eq!(blocked.layout.shape(), &[4, 1]);
         assert_eq!(blocked.n_buffered, 1);
@@ -2398,7 +2331,7 @@ mod tests {
             weights
         );
 
-        let error = StorageOperations::reshape(&mut blocked, &[8, 2]).unwrap_err();
+        let error = blocked.reshape(&[8, 2]).unwrap_err();
         assert!(error.is_incompatible_layout());
         assert_eq!(blocked.layout.input_shape(), &[4, 4]);
         assert_eq!(blocked.n_buffered, 1);

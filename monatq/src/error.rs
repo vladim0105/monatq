@@ -98,19 +98,6 @@ impl Error {
     pub fn is_invalid_input(&self) -> bool {
         matches!(self, Self::InvalidInput { .. })
     }
-
-    /// Classify an I/O error raised while decoding snapshot bytes.
-    ///
-    /// Decoders built on `std::io` report malformed input as
-    /// [`std::io::ErrorKind::InvalidData`]. That is a statement about the bytes, not about
-    /// the device, so it is lifted to [`Self::InvalidSnapshot`].
-    pub(crate) fn from_snapshot_io(error: std::io::Error) -> Self {
-        if error.kind() == std::io::ErrorKind::InvalidData {
-            Self::InvalidSnapshot(error.to_string())
-        } else {
-            Self::Io(error)
-        }
-    }
 }
 
 /// Allows callers with `io::Result`-shaped APIs, including the Python bindings, to keep

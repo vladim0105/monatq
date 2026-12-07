@@ -16,43 +16,24 @@ class TestKernelSelection:
         td = TensorDigest([4])
         assert td.kernel == "rankknot"
 
-    def test_kernel_can_be_named_explicitly(self):
-        assert TensorDigest([4], kernel="tdigest").kernel == "tdigest"
-        assert TensorDigest([4], kernel="rankknot").kernel == "rankknot"
-
-    def test_kernel_name_is_case_and_space_insensitive(self):
-        assert TensorDigest([4], kernel="  RankKnot ").kernel == "rankknot"
-
-    def test_unknown_kernel_is_rejected(self):
-        with pytest.raises(ValueError, match="unknown kernel"):
-            TensorDigest([4], kernel="unknown")
-
-    def test_both_dtypes_work_on_both_kernels(self):
-        for kernel in ("rankknot", "tdigest"):
-            for dtype in ("float32", "int32"):
-                td = TensorDigest([2], kernel=kernel, dtype=dtype)
-                assert td.kernel == kernel
-                assert td.dtype == dtype
+    def test_both_dtypes_work(self):
+        for dtype in ("float32", "int32"):
+            td = TensorDigest([2], dtype=dtype)
+            assert td.kernel == "rankknot"
+            assert td.dtype == dtype
 
 
 class TestConfigKnobs:
-    def test_compression_is_rejected_for_rankknot(self):
-        # Silently ignoring an accuracy knob is the failure mode this prevents.
-        with pytest.raises(ValueError, match="compression is a tdigest setting"):
-            TensorDigest([4], kernel="rankknot", compression=100)
-
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
     @pytest.mark.parametrize("capacity", [0, 8])
-    def test_buffer_capacity_is_accepted_for_both_kernels(self, kernel, capacity):
-        td = TensorDigest([1], kernel=kernel, buffer_capacity=capacity)
+    def test_buffer_capacity_is_accepted(self, capacity):
+        td = TensorDigest([1], buffer_capacity=capacity)
         for value in range(100):
             td.update(np.array([float(value)], dtype=np.float32))
         assert td.quantile(0.0)[0] == pytest.approx(0.0)
         assert td.quantile(1.0)[0] == pytest.approx(99.0)
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_buffer_capacity_applies_to_blocks(self, kernel):
-        td = TensorDigest([2, 8], kernel=kernel, block_size=4, buffer_capacity=0)
+    def test_buffer_capacity_applies_to_blocks(self):
+        td = TensorDigest([2, 8], block_size=4, buffer_capacity=0)
         for value in range(10):
             td.update(np.full(16, float(value), dtype=np.float32))
         assert td.quantile(1.0) == pytest.approx([9.0] * 4)
@@ -88,11 +69,9 @@ class TestConfigKnobs:
         assert by_count.blocks_per_axis == 4
         assert by_count.axis == -1
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_balanced_count_blocks_expose_atomic_geometry(self, kernel):
+    def test_balanced_count_blocks_expose_atomic_geometry(self):
         td = TensorDigest(
             [2, 5, 2],
-            kernel=kernel,
             blocks=BlockConfig(blocks_per_axis=2, axis=1),
         )
         assert td.shape == [2, 5, 2]
@@ -110,9 +89,8 @@ class TestConfigKnobs:
         with pytest.raises(IndexError):
             td.cell_quantiles(td.block_count, [0.5])
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_fixed_size_blocks_keep_short_final_group(self, kernel):
-        td = TensorDigest([2, 5], kernel=kernel, blocks=BlockConfig(block_size=2))
+    def test_fixed_size_blocks_keep_short_final_group(self):
+        td = TensorDigest([2, 5], blocks=BlockConfig(block_size=2))
         assert td.shape == [2, 5]
         assert td.block_shape == [2, 3]
         assert td.block_config == BlockConfig(block_size=2, axis=1)
@@ -120,7 +98,6 @@ class TestConfigKnobs:
         assert td.quantile(0.0) == [0.0, 2.0, 4.0, 5.0, 7.0, 9.0]
         assert td.quantile(1.0) == [1.0, 3.0, 4.0, 6.0, 8.0, 9.0]
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
     @pytest.mark.parametrize("dtype", ["float32", "int32"])
     @pytest.mark.parametrize(
         ("config", "expected_shape", "expected_config"),
@@ -130,9 +107,9 @@ class TestConfigKnobs:
         ],
     )
     def test_block_modes_and_snapshot(
-        self, kernel, dtype, config, expected_shape, expected_config
+        self, dtype, config, expected_shape, expected_config
     ):
-        td = TensorDigest([2, 5], kernel=kernel, dtype=dtype, blocks=config)
+        td = TensorDigest([2, 5], dtype=dtype, blocks=config)
         assert td.shape == [2, 5]
         assert td.block_shape == expected_shape
         row = np.arange(10, dtype=dtype).reshape(2, 5)
@@ -155,14 +132,13 @@ class TestConfigKnobs:
         assert sized.block_config == BlockConfig(block_size=2, axis=1)
         assert repr(sized.block_config) == "BlockConfig(block_size=2, axis=1)"
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
     @pytest.mark.parametrize("mode", ["block_size", "blocks_per_axis"])
     @pytest.mark.parametrize("axis", [0, 1, 2])
-    def test_signed_axes_share_rust_layout(self, kernel, mode, axis):
+    def test_signed_axes_share_rust_layout(self, mode, axis):
         shape = [2, 5, 3]
-        positive = TensorDigest(shape, kernel=kernel, blocks=BlockConfig(**{mode: 2}, axis=axis))
-        negative = TensorDigest(shape, kernel=kernel, blocks=BlockConfig(**{mode: 2}, axis=axis - 3))
-        shorthand = TensorDigest(shape, kernel=kernel, **{mode: 2}, block_axis=axis - 3)
+        positive = TensorDigest(shape, blocks=BlockConfig(**{mode: 2}, axis=axis))
+        negative = TensorDigest(shape, blocks=BlockConfig(**{mode: 2}, axis=axis - 3))
+        shorthand = TensorDigest(shape, **{mode: 2}, block_axis=axis - 3)
         row = np.arange(30, dtype=np.float32).reshape(shape)
         for digest in [positive, negative, shorthand]:
             digest.update(row)
@@ -204,8 +180,8 @@ class TestConfigKnobs:
             TensorDigest([2, 3], block_axis=1)
 
 
-def _filled(kernel, shape=(2, 2), n=400):
-    td = TensorDigest(list(shape), kernel=kernel)
+def _filled(shape=(2, 2), n=400):
+    td = TensorDigest(list(shape))
     rng = np.random.default_rng(0)
     for _ in range(n):
         td.update(rng.normal(size=shape).astype(np.float32))
@@ -213,22 +189,20 @@ def _filled(kernel, shape=(2, 2), n=400):
 
 
 class TestRankKnotOperations:
-    """Operations that reported NotImplementedError for RankKnot until now."""
-
-    def test_analyze_works_on_the_default_kernel(self):
-        td = TensorDigest([1], kernel="rankknot")
+    def test_analyze_works(self):
+        td = TensorDigest([1])
         rng = np.random.default_rng(1)
         for _ in range(4000):
             td.update(np.array([rng.normal()], dtype=np.float32))
         assert td.analyze() == ["Normal"]
 
-    def test_merge_all_works_on_the_default_kernel(self):
-        merged = _filled("rankknot").merge_all()
+    def test_merge_all_works(self):
+        merged = _filled().merge_all()
         assert merged.block_count == 1
         assert merged.kernel == "rankknot"
 
     def test_without_zeros_recovers_spread_behind_a_zero_spike(self):
-        td = TensorDigest([1], kernel="rankknot")
+        td = TensorDigest([1])
         rng = np.random.default_rng(2)
         for i in range(4000):
             value = 0.0 if i % 5 else rng.normal()
@@ -242,21 +216,19 @@ class TestRankKnotOperations:
         assert iqr == pytest.approx(1.349, abs=0.25)
 
     def test_visualize_is_available(self):
-        # Only that it is no longer NotImplementedError; the server itself is covered in Rust.
-        assert hasattr(TensorDigest([1], kernel="rankknot"), "visualize")
+        assert hasattr(TensorDigest([1]), "visualize")
 
 
 class TestSnapshots:
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
     @pytest.mark.parametrize("dtype", ["float32", "int32"])
-    def test_load_detects_kernel_and_dtype(self, kernel, dtype):
-        td = TensorDigest([3], kernel=kernel, dtype=dtype)
+    def test_load_detects_dtype(self, dtype):
+        td = TensorDigest([3], dtype=dtype)
         np_dtype = np.float32 if dtype == "float32" else np.int32
         for value in range(200):
             td.update(np.array([value, -value, 1], dtype=np_dtype))
         expected = td.quantile(0.5)
 
-        path = os.path.join(tempfile.gettempdir(), f"monatq_{kernel}_{dtype}.bin")
+        path = os.path.join(tempfile.gettempdir(), f"monatq_rankknot_{dtype}.bin")
         try:
             td.save(path)
             restored = TensorDigest.load(path)
@@ -264,12 +236,12 @@ class TestSnapshots:
             if os.path.exists(path):
                 os.remove(path)
 
-        assert restored.kernel == kernel
+        assert restored.kernel == "rankknot"
         assert restored.dtype == dtype
         assert restored.quantile(0.5) == pytest.approx(expected)
 
     def test_to_bytes_and_from_bytes_round_trip(self):
-        td = _filled("rankknot")
+        td = _filled()
         expected = td.quantile(0.5)
         restored = TensorDigest.from_bytes(td.to_bytes())
         assert restored.kernel == "rankknot"
@@ -281,9 +253,8 @@ class TestSnapshots:
 
 
 class TestReshape:
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_reshape_and_remap_keep_values_and_reject_splits(self, kernel):
-        digest = TensorDigest([2, 3], kernel=kernel, buffer_capacity=8)
+    def test_reshape_and_remap_keep_values_and_reject_splits(self):
+        digest = TensorDigest([2, 3], buffer_capacity=8)
         row = np.arange(6, dtype=np.float32)
         digest.update(row)
         digest.reshape([3, 2])
@@ -300,7 +271,6 @@ class TestReshape:
 
         pooled = TensorDigest(
             [2, 8],
-            kernel=kernel,
             buffer_capacity=8,
             blocks=BlockConfig(block_size=4),
         )
@@ -322,7 +292,7 @@ class TestReshape:
         assert pooled.block_config == BlockConfig(block_size=4, axis=0)
         assert pooled.quantile(0.0) == pytest.approx([0.0, 4.0, 8.0, 12.0])
 
-        separate = TensorDigest([8], kernel=kernel)
+        separate = TensorDigest([8])
         separate.update(np.arange(8, dtype=np.float32))
         with pytest.raises(ValueError, match="merge"):
             separate.remap([8], BlockConfig(block_size=4))
@@ -331,9 +301,8 @@ class TestReshape:
 
 
 class TestPermute:
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_permute_moves_elements_like_numpy_transpose(self, kernel):
-        digest = TensorDigest([2, 3, 4], kernel=kernel, buffer_capacity=8)
+    def test_permute_moves_elements_like_numpy_transpose(self):
+        digest = TensorDigest([2, 3, 4], buffer_capacity=8)
         sample = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
         digest.update(sample)
         digest.permute([2, 0, 1])
@@ -348,11 +317,9 @@ class TestPermute:
         assert digest.quantile(0.0) == pytest.approx(list(sample.reshape(-1)))
         assert digest.quantile(1.0) == pytest.approx(list((sample + 100).reshape(-1)))
 
-    @pytest.mark.parametrize("kernel", ["rankknot", "tdigest"])
-    def test_permute_keeps_blocks_with_their_axis_and_rejects_bad_axes(self, kernel):
+    def test_permute_keeps_blocks_with_their_axis_and_rejects_bad_axes(self):
         digest = TensorDigest(
             [2, 8],
-            kernel=kernel,
             buffer_capacity=8,
             blocks=BlockConfig(block_size=4),
         )

@@ -9,12 +9,20 @@ Notable changes to `monatq` are documented in this file.
 - **Reshape and remap.** `TensorDigest::reshape` changes the shape accepted by `update` without flushing or recompressing. `remap` changes that shape and the block grouping together. Elementwise digests accept any shape with the same element count. A blocked digest moves only when every block still covers the same elements. Splitting a pooled block, or merging blocks that are still separate, returns `Error::IncompatibleLayout` and leaves the digest unchanged. Pending rows stay in flat element order. Python: `digest.reshape(shape)` and `digest.remap(shape, blocks=None)`, both raising `ValueError`.
 - **Permute.** `TensorDigest::permute(axes)` reorders the tensor axes like numpy's `transpose(axes)` or torch's `permute`. Unlike `reshape` and `remap`, it moves elements: every element's summary and any rows still waiting to be compressed move with it, and nothing is flushed or recompressed. A block grouping follows its axis, so blocked digests are never rejected. `axes` must name every axis once (negative axes allowed); otherwise `Error::InvalidConfig` is returned and the digest is unchanged. Python: `digest.permute(axes)`, raising `ValueError`.
 - **Digest merging, axis merging, batch ingestion, CDF, `quantile_into`, and knot export.**
-  - `TensorDigest::merge(&mut other)` merges another digest of identical shape and block layout into `self` block-by-block in parallel (both kernels).
-  - `TensorDigest::update_batch(&data)` ingests contiguous batches of `N * numel()` samples, compressing full buffer-sized chunks directly without copying into `row_buffer` (both kernels).
-  - `TensorDigest::merge_axis(axis)` pools all blocks along any signed axis of `block_shape`, reducing that axis out of the resulting elementwise digest (both kernels).
-  - `TensorDigest::cdf(x)` and `TensorDigest::cell_cdf(idx, xs)` estimate empirical cumulative probabilities `P(X <= x)` (both kernels).
-  - `TensorDigest::quantile_into(q, out)` writes block quantiles directly into a caller-provided slice without allocating (both kernels).
-  - `TensorDigest::<T, RankKnot>::cell_knots(idx)` and `monatq::Knot` export a block's active weighted support `(value, count, pure)` in ascending order.
+  - `TensorDigest::merge(&mut other)` merges another digest of identical shape and block layout into `self` block-by-block in parallel.
+  - `TensorDigest::update_batch(&data)` ingests contiguous batches of `N * numel()` samples, compressing full buffer-sized chunks directly without copying into `row_buffer`.
+  - `TensorDigest::merge_axis(axis)` pools all blocks along any signed axis of `block_shape`, reducing that axis out of the resulting elementwise digest.
+  - `TensorDigest::cdf(x)` and `TensorDigest::cell_cdf(idx, xs)` estimate empirical cumulative probabilities `P(X <= x)`.
+  - `TensorDigest::quantile_into(q, out)` writes block quantiles directly into a caller-provided slice without allocating.
+  - `TensorDigest::cell_knots(idx)` and `monatq::Knot` export a block's active weighted support `(value, count, pure)` in ascending order.
+
+### Breaking changes
+
+- **Removed `TDigest` kernel and kernel generic parameter.** RankKnot is now the sole quantile summary backend:
+  - Removed `TDigest`, `TDigestConfig`, `DigestKernel`, and the `RankKnot` marker type.
+  - Simplified `TensorDigest<T, K = RankKnot>` to `TensorDigest<T>`.
+  - Removed `AnyTensorDigest::TDigestF32` and `AnyTensorDigest::TDigestI32`; `from_bytes` / `load` only decode RankKnot snapshots.
+  - Python: removed `kernel` and `compression` parameters from `TensorDigest(...)`. `digest.kernel` continues to return `"rankknot"`.
 
 ### Changed
 

@@ -20,9 +20,9 @@ struct Args {
     #[arg(short, long, default_value_t = 2_000)]
     samples: u32,
 
-    /// Compression parameter for each kernel.
-    #[arg(short, long, default_value_t = 100)]
-    compression: usize,
+    /// Buffer capacity (values collected per block before compression).
+    #[arg(short, long, default_value_t = 16)]
+    buffer_capacity: usize,
 }
 
 #[derive(Clone)]
@@ -39,11 +39,10 @@ fn main() -> monatq::Result<()> {
     let args = Args::parse();
     let shape = &args.shape.0;
     let numel: usize = shape.iter().product();
-    let mut td = TensorDigest::<_, monatq::TDigest>::with_config(
+    let mut td = TensorDigest::<f32>::with_config(
         shape,
-        monatq::TDigestConfig {
-            compression: args.compression,
-            ..Default::default()
+        monatq::RankKnotConfig {
+            buffer_capacity: args.buffer_capacity,
         },
     );
 

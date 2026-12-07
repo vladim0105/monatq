@@ -76,16 +76,15 @@ fn try_torch(data: &Bound<'_, PyAny>, numel: usize) -> PyResult<Option<(usize, u
 
 /// Common input handling for all element types:
 /// buffer protocol (numpy) → torch fast path → Python list fallback.
-fn update_typed<T, K>(
+fn update_typed<T>(
     py: Python<'_>,
-    d: &mut monatq::TensorDigest<T, K>,
+    d: &mut monatq::TensorDigest<T>,
     data: &Bound<'_, PyAny>,
     numel: usize,
     dtype_name: &'static str,
 ) -> PyResult<()>
 where
     T: monatq::TensorValue + pyo3::buffer::Element + for<'a, 'py> FromPyObject<'a, 'py> + Default,
-    K: monatq::DigestKernel<T>,
 {
     // Buffer protocol (numpy arrays)
     if let Ok(buf) = PyBuffer::<T>::get(data) {
@@ -125,28 +124,18 @@ where
     Ok(())
 }
 
-/// One digest over every supported (element type, kernel) pair.
-///
-/// Python cannot carry Rust type parameters, so the static choice has to be reified into an
-/// enum here. Each arm is still a monomorphised `TensorDigest` with no dynamic dispatch.
+/// One digest over every supported element type.
 enum Inner {
-    TDigestF32(monatq::TensorDigest<f32, monatq::TDigest>),
-    TDigestI32(monatq::TensorDigest<i32, monatq::TDigest>),
-    RankKnotF32(monatq::TensorDigest<f32, monatq::RankKnot>),
-    RankKnotI32(monatq::TensorDigest<i32, monatq::RankKnot>),
+    F32(monatq::TensorDigest<f32>),
+    I32(monatq::TensorDigest<i32>),
 }
 
 /// Run the same expression against whichever digest an [`Inner`] holds.
-///
-/// Written as a macro rather than a trait object so the four arms stay statically
-/// dispatched, and so adding a method does not mean writing the same four-way match again.
 macro_rules! dispatch {
     ($self:expr, $d:ident => $body:expr) => {
         match $self {
-            Inner::TDigestF32($d) => $body,
-            Inner::TDigestI32($d) => $body,
-            Inner::RankKnotF32($d) => $body,
-            Inner::RankKnotI32($d) => $body,
+            Inner::F32($d) => $body,
+            Inner::I32($d) => $body,
         }
     };
 }
@@ -155,10 +144,8 @@ macro_rules! dispatch {
 macro_rules! dispatch_rewrap {
     ($self:expr, $d:ident => $body:expr) => {
         match $self {
-            Inner::TDigestF32($d) => Inner::TDigestF32($body),
-            Inner::TDigestI32($d) => Inner::TDigestI32($body),
-            Inner::RankKnotF32($d) => Inner::RankKnotF32($body),
-            Inner::RankKnotI32($d) => Inner::RankKnotI32($body),
+            Inner::F32($d) => Inner::F32($body),
+            Inner::I32($d) => Inner::I32($body),
         }
     };
 }
@@ -166,10 +153,8 @@ macro_rules! dispatch_rewrap {
 impl From<monatq::AnyTensorDigest> for Inner {
     fn from(any: monatq::AnyTensorDigest) -> Self {
         match any {
-            monatq::AnyTensorDigest::TDigestF32(d) => Inner::TDigestF32(d),
-            monatq::AnyTensorDigest::TDigestI32(d) => Inner::TDigestI32(d),
-            monatq::AnyTensorDigest::RankKnotF32(d) => Inner::RankKnotF32(d),
-            monatq::AnyTensorDigest::RankKnotI32(d) => Inner::RankKnotI32(d),
+            monatq::AnyTensorDigest::RankKnotF32(d) => Inner::F32(d),
+            monatq::AnyTensorDigest::RankKnotI32(d) => Inner::I32(d),
         }
     }
 }
@@ -201,15 +186,12 @@ impl Inner {
     }
     fn dtype(&self) -> &'static str {
         match self {
-            Inner::TDigestF32(_) | Inner::RankKnotF32(_) => "float32",
-            Inner::TDigestI32(_) | Inner::RankKnotI32(_) => "int32",
+            Inner::F32(_) => "float32",
+            Inner::I32(_) => "int32",
         }
     }
     fn kernel(&self) -> &'static str {
-        match self {
-            Inner::TDigestF32(_) | Inner::TDigestI32(_) => "tdigest",
-            Inner::RankKnotF32(_) | Inner::RankKnotI32(_) => "rankknot",
-        }
+        "rankknot"
     }
     fn update(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let numel = self.numel();
@@ -370,20 +352,15 @@ struct PyTensorDigest {
 
 #[pymethods]
 impl PyTensorDigest {
-    /// Build a digest over `shape`.
+    /// Build a RankKnot digest over `shape`.
     ///
-    /// `kernel` defaults to `"rankknot"`. `buffer_capacity` is the number of new values each
-    /// block collects before compression, for either kernel; zero disables buffering.
-    /// `compression` belongs to `"tdigest"`. Passing it to another kernel is an error rather
-    /// than a silent no-op, because silently ignoring an accuracy knob is the kind of thing a
-    /// caller only discovers from a bad result much later.
+    /// `buffer_capacity` is the number of new values each block collects before compression;
+    /// zero disables buffering.
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (shape, *, kernel = "rankknot", compression = None, buffer_capacity = None, dtype = None, blocks = None, block_size = None, blocks_per_axis = None, block_axis = None))]
+    #[pyo3(signature = (shape, *, buffer_capacity = None, dtype = None, blocks = None, block_size = None, blocks_per_axis = None, block_axis = None))]
     fn new(
         shape: Vec<usize>,
-        kernel: &str,
-        compression: Option<usize>,
         buffer_capacity: Option<usize>,
         dtype: Option<&Bound<'_, PyAny>>,
         blocks: Option<PyRef<'_, PyBlockConfig>>,
@@ -392,7 +369,6 @@ impl PyTensorDigest {
         block_axis: Option<isize>,
     ) -> PyResult<Self> {
         let dtype = dtype.map(normalize_dtype).transpose()?.unwrap_or("float32");
-        let kernel_name = kernel.trim().to_ascii_lowercase();
 
         if blocks.is_some()
             && (block_size.is_some() || blocks_per_axis.is_some() || block_axis.is_some())
@@ -416,59 +392,23 @@ impl PyTensorDigest {
             None
         };
 
-        let reject = |knob: &str, owner: &str| {
-            Err(PyValueError::new_err(format!(
-                "{knob} is a {owner} setting and has no effect on kernel {kernel_name:?}"
-            )))
+        let config = match buffer_capacity {
+            Some(capacity) => monatq::RankKnotConfig {
+                buffer_capacity: capacity,
+            },
+            None => monatq::RankKnotConfig::default(),
         };
-
-        let inner = match kernel_name.as_str() {
-            "rankknot" => {
-                if compression.is_some() {
-                    return reject("compression", "tdigest");
-                }
-                let config = match buffer_capacity {
-                    Some(capacity) => monatq::RankKnotConfig {
-                        buffer_capacity: capacity,
-                    },
-                    None => monatq::RankKnotConfig::default(),
-                };
-                match dtype {
-                    "float32" => Inner::RankKnotF32(match block_config {
-                        Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
-                            .map_err(to_py_err)?,
-                        None => monatq::TensorDigest::with_config(&shape, config),
-                    }),
-                    _ => Inner::RankKnotI32(match block_config {
-                        Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
-                            .map_err(to_py_err)?,
-                        None => monatq::TensorDigest::with_config(&shape, config),
-                    }),
-                }
-            }
-            "tdigest" => {
-                let config = monatq::TDigestConfig {
-                    compression: compression.unwrap_or(100),
-                    buffer_capacity,
-                };
-                match dtype {
-                    "float32" => Inner::TDigestF32(match block_config {
-                        Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
-                            .map_err(to_py_err)?,
-                        None => monatq::TensorDigest::with_config(&shape, config),
-                    }),
-                    _ => Inner::TDigestI32(match block_config {
-                        Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
-                            .map_err(to_py_err)?,
-                        None => monatq::TensorDigest::with_config(&shape, config),
-                    }),
-                }
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown kernel {other:?}; supported: rankknot, tdigest"
-                )));
-            }
+        let inner = match dtype {
+            "float32" => Inner::F32(match block_config {
+                Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
+                    .map_err(to_py_err)?,
+                None => monatq::TensorDigest::with_config(&shape, config),
+            }),
+            _ => Inner::I32(match block_config {
+                Some(b) => monatq::TensorDigest::with_block_config(&shape, config, b)
+                    .map_err(to_py_err)?,
+                None => monatq::TensorDigest::with_config(&shape, config),
+            }),
         };
         Ok(Self { inner })
     }

@@ -1,5 +1,5 @@
 //! RankKnot's `analyze` and `without_zeros`, the last two kernel operations to be filled in.
-use monatq::{Distribution, RankKnot, TensorDigest};
+use monatq::{Distribution, TensorDigest};
 use statrs::distribution::{ContinuousCDF, Laplace, LogNormal, Normal, Uniform};
 
 /// Deterministic inverse-CDF sampling, matching `tests/analyze.rs`.
@@ -10,7 +10,7 @@ fn samples<D: ContinuousCDF<f64, f64>>(dist: &D, n: usize) -> Vec<f32> {
 }
 
 fn classify(values: &[f32]) -> Distribution {
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut td = TensorDigest::<f32>::new(&[1]);
     for &v in values {
         td.update(&[v]).unwrap();
     }
@@ -45,7 +45,7 @@ fn analyze_reports_unknown_for_degenerate_and_empty_positions() {
     assert_eq!(classify(&[7.0; 500]), Distribution::Unknown);
 
     // A position that never saw an observation must not be classified as anything.
-    let mut empty = TensorDigest::<f32, RankKnot>::new(&[3]);
+    let mut empty = TensorDigest::<f32>::new(&[3]);
     assert_eq!(
         empty.analyze().unwrap(),
         vec![
@@ -61,7 +61,7 @@ fn analyze_classifies_each_position_independently() {
     let normal = samples(&Normal::new(0.0, 1.0).unwrap(), 2000);
     let uniform = samples(&Uniform::new(0.0, 1.0).unwrap(), 2000);
 
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut td = TensorDigest::<f32>::new(&[2]);
     for (&n, &u) in normal.iter().zip(uniform.iter()) {
         td.update(&[n, u]).unwrap();
     }
@@ -80,7 +80,7 @@ fn without_zeros_recovers_the_shape_a_zero_spike_was_hiding() {
     values.extend_from_slice(&normal);
     values.sort_by(f32::total_cmp);
 
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut td = TensorDigest::<f32>::new(&[1]);
     for &v in &values {
         td.update(&[v]).unwrap();
     }
@@ -108,7 +108,7 @@ fn without_zeros_recovers_the_shape_a_zero_spike_was_hiding() {
 
 #[test]
 fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut td = TensorDigest::<f32>::new(&[1]);
     for _ in 0..500 {
         td.update(&[0.0]).unwrap();
     }
@@ -129,7 +129,7 @@ fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
 
 #[test]
 fn without_zeros_on_an_all_zero_position_yields_an_empty_summary() {
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[1]);
+    let mut td = TensorDigest::<f32>::new(&[1]);
     for _ in 0..200 {
         td.update(&[0.0]).unwrap();
     }
@@ -145,14 +145,14 @@ fn without_zeros_on_an_all_zero_position_yields_an_empty_summary() {
 fn without_zeros_survives_a_snapshot_round_trip() {
     // The filtered digest keeps fewer counts than its observation weight, so it must still
     // satisfy the snapshot invariants that `from_payload` validates.
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut td = TensorDigest::<f32>::new(&[2]);
     for step in 0..300 {
         let v = (step % 7) as f32 - 3.0;
         td.update(&[v, 0.0]).unwrap();
     }
     let mut filtered = td.without_zeros().unwrap();
     let bytes = filtered.to_bytes().unwrap();
-    let mut restored = TensorDigest::<f32, RankKnot>::from_bytes(&bytes).unwrap();
+    let mut restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
         assert_eq!(restored.quantile(q), filtered.quantile(q), "q={q}");
     }
@@ -162,7 +162,7 @@ fn without_zeros_survives_a_snapshot_round_trip() {
 fn without_zeros_updates_weights_so_subsequent_merges_are_unbiased() {
     // Position 0 has 10 nonzero observations (at 1000.0) and 990 zeros.
     // Position 1 has 1000 nonzero observations (at 1.0).
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut td = TensorDigest::<f32>::new(&[2]);
     for i in 0..1_000 {
         let v0 = if i < 10 { 1_000.0 } else { 0.0 };
         td.update(&[v0, 1.0]).unwrap();

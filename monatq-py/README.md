@@ -21,7 +21,7 @@ The bindings accept NumPy arrays and PyTorch tensors directly (float32, CPU, con
 ```python
 from monatq import TensorDigest
 
-digest = TensorDigest(shape=[3, 4])    # kernel="rankknot" by default
+digest = TensorDigest(shape=[3, 4])
 
 for tensor in my_tensors:              # torch.Tensor or np.ndarray, shape [3, 4]
     digest.update(tensor)
@@ -34,28 +34,19 @@ digest.save("checkpoint.mq")
 digest = TensorDigest.load("checkpoint.mq")   # kernel and dtype are detected
 ```
 
-### Kernels
-
-`kernel` selects the summary structure. `"rankknot"` is the default and uses far less memory
-per tensor position; `"tdigest"` is the original.
+### Buffering and memory
 
 ```python
-TensorDigest(shape=[3, 4])                                  # rankknot
-TensorDigest(shape=[3, 4], buffer_capacity=512)             # rankknot, tuned
-TensorDigest(shape=[3, 4], kernel="tdigest", compression=100)
+TensorDigest(shape=[3, 4])                                         # default buffer_capacity=16
+TensorDigest(shape=[3, 4], buffer_capacity=512)                    # larger batch buffer
 TensorDigest(shape=[4096, 4096], block_size=8, buffer_capacity=0)  # least memory
 ```
 
-`buffer_capacity` works with both kernels. It is the number of new values each block
-collects before compression; the digest buffers `ceil(buffer_capacity / block_size)` whole
-tensor rows, and `0` disables buffering. Total memory is roughly
-`block_count × (S + 4 × buffer_capacity)` bytes, with `S` = 280 for RankKnot and about 4,900
-for the default TDigest. `compression` belongs to `"tdigest"`; passing it to `"rankknot"`
-raises `ValueError` rather than being silently ignored.
+`buffer_capacity` is the number of new values each block collects before compression; the
+digest buffers `ceil(buffer_capacity / block_size)` whole tensor rows, and `0` disables
+buffering. Total memory is roughly `block_count × (276 + 4 × buffer_capacity)` bytes.
 
-Everything after `shape` is keyword-only. Code written against the previous
-`TensorDigest(shape, compression)` positional form needs
-`TensorDigest(shape, kernel="tdigest", compression=...)`.
+Everything after `shape` is keyword-only.
 
 ### Blockwise tracking
 
@@ -84,7 +75,7 @@ assert balanced.block_shape == [256, 16, 2]
 assert TensorDigest(shape=[256, 129, 2]).block_config is None  # elementwise
 ```
 
-Both kernels support both modes. `axis` defaults to `-1` and accepts negative indices,
+`axis` defaults to `-1` and accepts negative indices,
 just like Rust's `BlockConfig`. Both `block_size` and `blocks_per_axis` must be positive;
 omit block arguments entirely for elementwise tracking, the default.
 
@@ -118,7 +109,7 @@ visualizer displays the block grid.
 
 When blocks pool multiple elements, updates do not retain full tensor sample buffers.
 Elementwise layouts retain normal buffering. Snapshots preserve the block mode and its
-settings for both kernels.
+settings.
 
 `reshape(shape)` changes the tensor shape `update` accepts and keeps the current grouping.
 `remap(shape, blocks=None)` changes the grouping as well; omit `blocks` for elementwise

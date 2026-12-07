@@ -2,7 +2,7 @@
 
 **Monakhov Tensor Quantiles** - approximate quantile tracking for tensors.
 
-`monatq` provides a unified `TensorDigest<T, K>` container with statically selected `RankKnot` and `TDigest` kernels. `K` defaults to `RankKnot`. Each kernel retains its optimized flat storage layout, and updates are parallelised element-wise via Rayon.
+`monatq` provides a `TensorDigest<T>` container backed by the compact RankKnot streaming rank summary. Each position retains a fixed-size flat summary layout, and updates are parallelised element-wise via Rayon.
 
 ## Use Cases
 
@@ -143,28 +143,26 @@ earlier must be regenerated; incompatible versions are rejected explicitly.
 
 ### Buffering and memory
 
-Both kernels accept `buffer_capacity`: the number of new values each block collects before
+`RankKnotConfig` accepts `buffer_capacity`: the number of new values each block collects before
 it is compressed. The digest buffers `ceil(buffer_capacity / block_len)` whole tensor rows,
 so with one-element blocks it is simply the number of buffered samples. When one sample
 already fills a block, or `buffer_capacity` is `0`, samples are compressed immediately and
 no buffer is allocated. Larger values batch more work per compression; `0` uses the least
-memory. The defaults are 16 for RankKnot and `2 × compression` for TDigest. RankKnot's
-default keeps the buffer (64 bytes per block) well below its 280-byte summary state.
-RankKnot's accuracy does not depend on `buffer_capacity`, so for it this is purely a
+memory. The default is 16, keeping the buffer (64 bytes per block) well below the 268-byte
+summary state. Accuracy does not depend on `buffer_capacity`, so this is purely a
 memory-versus-throughput setting.
 
 Total memory is approximately
 
 ```text
-block_count × (S + 4 × buffer_capacity) bytes
+block_count × (276 + 4 × buffer_capacity) bytes
 ```
 
-where `block_count ≈ numel / block_len`, `S` is 280 bytes for RankKnot and about
-`48 × compression + 100` bytes (≈4,900) for TDigest, and the buffer term is zero when no
-buffer is allocated. This excludes the caller's input tensor and per-worker scratch. For a
-`[128256, 4096]` embedding tracked with RankKnot, elementwise tracking with the default
-buffer needs about 181 GB; blocks of 8 need about 23 GB (18 GB with `buffer_capacity: 0`);
-blocks of 256 need about 0.57 GB.
+where `block_count ≈ numel / block_len` and the buffer term is zero when no buffer is
+allocated. This excludes the caller's input tensor and per-worker scratch. For a
+`[128256, 4096]` embedding, elementwise tracking with the default buffer needs about 179 GB;
+blocks of 8 need about 22 GB (18 GB with `buffer_capacity: 0`); blocks of 256 need about
+0.56 GB.
 
 ```rust
 use monatq::{BlockConfig, RankKnotConfig, TensorDigest};
@@ -176,46 +174,20 @@ let mut digest = TensorDigest::<f32>::with_block_config(
 )?;
 ```
 
-### Why RankKnot is the default
+### RankKnot summary
 
 RankKnot is a compact streaming rank summary designed for tensors with many independently
 tracked positions. For each position it retains at most 32 `f32` knots, a 32-bit
 observation count per knot, a mask for retained exact repeated-value intervals, and exact minimum
-and maximum sidecars. The knot summary occupies **272 bytes per position**, plus an 8-byte observation counter, compared with
-approximately **4,900 bytes** for the default TDigest configuration. Updates are buffered
-until each position has 16 new values, and positions are compressed independently in
-parallel with Rayon.
+and maximum sidecars. The knot summary occupies **268 bytes per position**, plus an 8-byte
+observation counter. Updates are buffered until each position has 16 new values, and positions
+are compressed independently in parallel with Rayon.
 
-In the initial ten-workload accuracy suite, RankKnot had lower mean and maximum rank error
-than TDigest on nine workloads; TDigest won the 95%-zero activation case. A local Apple M4
-run measured about 94% less retained heap and 95% less peak heap for RankKnot. Tensor-wide
-RankKnot merges had lower mean and maximum error than TDigest on all ten representative
-workloads.
+Supported element types are `f32` and `i32`. `i32` values are summarised at `f32` resolution,
+so integer magnitudes above 2^24 round to the nearest representable value.
 
-These are initial results, not universal guarantees: adversarial workloads have mixed
-winners, and throughput depends on tensor shape and platform. See the
-[RankKnot algorithm specification](https://github.com/vladim0105/monatq/blob/master/docs/rankknot.md)
-for the algorithm, invariants, complexity, complete initial results, reproduction commands,
-and limitations.
-
-### Kernels
-
-| Kernel | Element types | Contract |
-| --- | --- | --- |
-| `RankKnot` *(default)* | `f32`, `i32` | complete; 272 B of state per position |
-| `TDigest` | `f32`, `i32` | complete; ~4,900 B of state per position |
-
-Every kernel is selected statically, so there is no runtime dispatch cost. Name one
-explicitly to override the default:
-
-```rust
-use monatq::{TDigest, TensorDigest};
-
-let mut digest = TensorDigest::<f32, TDigest>::new(&[3, 4]);
-```
-
-Both kernels summarise `i32` at `f32` resolution, so integer magnitudes above 2^24
-round to the nearest representable value.
+See the [RankKnot algorithm specification](https://github.com/vladim0105/monatq/blob/master/docs/rankknot.md)
+for the algorithm, invariants, complexity, and limitations.
 
 ### Errors
 
@@ -261,17 +233,14 @@ println!("{} over {}", restored_any.kernel_name(), restored_any.dtype_name());
 
 `to_bytes` uses the same zstd-compressed bincode snapshot format as `save`, so file and
 in-memory snapshots are interchangeable. Snapshots are self-describing: `monatq::from_bytes`
-and `monatq::load` return an `AnyTensorDigest` identifying the kernel and element type, while
-the typed loaders still reject a snapshot written by a different kernel rather than
-reinterpreting its state. Each kernel uses one current versioned format for both element-wise and
-blockwise tracking. Older snapshot formats are rejected; regenerate existing snapshots.
-Snapshots contain summary state, not ingestion workspace: TDigest reconstructs its row buffer
-and derived capacities on load, while RankKnot stores its per-block states directly.
+and `monatq::load` return an `AnyTensorDigest` identifying the element type, while the typed
+loaders validate the stored type and format version. Older snapshot formats are rejected;
+regenerate existing snapshots. Snapshots contain summary state, not ingestion workspace.
 
 ## Features
 
 - **Parallel updates** - element-wise compression runs in parallel via Rayon
-- **Custom T-Digest** - optimised implementation for the tensor case, making per-position quantile tracking practical at tensor scale
+- **Compact RankKnot summary** - 268 B per-position quantile state making per-element tracking practical at tensor scale
 - **Distribution analysis** - classify each position as Normal, Uniform, Laplace, or LogNormal by fitting an empirical quantile profile
 - **Snapshots** - zstd-compressed bincode snapshots via file-based `save` / `load` or in-memory `to_bytes` / `from_bytes`, versioned and validated on load
 - **Typed errors** - fallible calls return `monatq::Result`; infallible ones stay infallible

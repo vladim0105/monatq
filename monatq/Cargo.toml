@@ -2,12 +2,12 @@
 name = "monatq"
 version = "0.4.1"
 edition = "2024"
-description = "Approximate quantile tracking for tensors, with element-wise parallel updates and selectable summary kernels"
+description = "Approximate quantile tracking for tensors using the RankKnot streaming summary"
 license = "Apache-2.0"
 repository = "https://github.com/vladim0105/monatq"
 authors = ["Vladimir Monakhov"]
 readme = "../README.md"
-keywords = ["tensor", "quantile", "tdigest", "statistics", "distribution"]
+keywords = ["tensor", "quantile", "rankknot", "statistics", "distribution"]
 categories = ["science", "mathematics"]
 
 [features]

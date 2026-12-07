@@ -1,24 +1,9 @@
 //! Permute reorders axes while every element and block keeps its history, including rows that
 //! are still waiting to be compressed.
-use monatq::{
-    BlockConfig, DigestKernel, Error, RankKnot, RankKnotConfig, TDigest, TDigestConfig,
-    TensorDigest,
-};
+use monatq::{BlockConfig, Error, RankKnotConfig, TensorDigest};
 
-fn rankknot(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32, RankKnot> {
+fn digest_with(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32> {
     TensorDigest::with_block_config(shape, RankKnotConfig { buffer_capacity: 8 }, blocks).unwrap()
-}
-
-fn tdigest(shape: &[usize], blocks: BlockConfig) -> TensorDigest<f32, TDigest> {
-    TensorDigest::with_block_config(
-        shape,
-        TDigestConfig {
-            compression: 20,
-            buffer_capacity: Some(8),
-        },
-        blocks,
-    )
-    .unwrap()
 }
 
 /// Reference transpose of a row-major tensor.
@@ -40,7 +25,7 @@ fn transpose(data: &[f32], shape: &[usize], axes: &[usize]) -> Vec<f32> {
     out
 }
 
-fn elementwise_permute_moves_every_element<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn elementwise_permute_moves_every_element(mut digest: TensorDigest<f32>) {
     let first: Vec<f32> = (0..24).map(|value| value as f32).collect();
     let second: Vec<f32> = first.iter().map(|value| value + 100.0).collect();
     digest.update(&first).unwrap();
@@ -68,12 +53,11 @@ fn elementwise_permute_moves_every_element<K: DigestKernel<f32>>(mut digest: Ten
 }
 
 #[test]
-fn elementwise_permute_moves_every_element_on_both_kernels() {
-    elementwise_permute_moves_every_element(rankknot(&[2, 3, 4], BlockConfig::Elementwise));
-    elementwise_permute_moves_every_element(tdigest(&[2, 3, 4], BlockConfig::Elementwise));
+fn elementwise_permute_moves_every_element_test() {
+    elementwise_permute_moves_every_element(digest_with(&[2, 3, 4], BlockConfig::Elementwise));
 }
 
-fn negative_axes_and_round_trip<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn negative_axes_and_round_trip(mut digest: TensorDigest<f32>) {
     let sample: Vec<f32> = (0..6).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     digest.permute(&[-1, -2]).unwrap();
@@ -86,11 +70,10 @@ fn negative_axes_and_round_trip<K: DigestKernel<f32>>(mut digest: TensorDigest<f
 
 #[test]
 fn negative_axes_and_inverse_permutation_restore_the_digest() {
-    negative_axes_and_round_trip(rankknot(&[2, 3], BlockConfig::Elementwise));
-    negative_axes_and_round_trip(tdigest(&[2, 3], BlockConfig::Elementwise));
+    negative_axes_and_round_trip(digest_with(&[2, 3], BlockConfig::Elementwise));
 }
 
-fn blocks_follow_their_axis<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn blocks_follow_their_axis(mut digest: TensorDigest<f32>) {
     // Rows of [2, 8] pooled in groups of four along axis 1: blocks [[0..4), [4..8)] / [[8..12), [12..16)].
     let sample: Vec<f32> = (0..16).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
@@ -121,14 +104,11 @@ fn blocks_follow_their_axis<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, 
 }
 
 #[test]
-fn blocks_follow_their_axis_on_both_kernels() {
-    blocks_follow_their_axis(rankknot(&[2, 8], BlockConfig::block_size(4, -1)));
-    blocks_follow_their_axis(tdigest(&[2, 8], BlockConfig::block_size(4, -1)));
+fn blocks_follow_their_axis_test() {
+    blocks_follow_their_axis(digest_with(&[2, 8], BlockConfig::block_size(4, -1)));
 }
 
-fn pending_rows_move_with_elements_when_blocks_do_not<K: DigestKernel<f32>>(
-    mut digest: TensorDigest<f32, K>,
-) {
+fn pending_rows_move_with_elements_when_blocks_do_not(mut digest: TensorDigest<f32>) {
     // Block order is unchanged by this permutation ([2, 1] -> [1, 2] compact), but the
     // elements still move, so buffered rows must be transposed before they are compressed.
     let sample: Vec<f32> = (0..8).map(|value| value as f32).collect();
@@ -142,17 +122,13 @@ fn pending_rows_move_with_elements_when_blocks_do_not<K: DigestKernel<f32>>(
 
 #[test]
 fn pending_rows_are_reordered_even_when_block_order_is_unchanged() {
-    pending_rows_move_with_elements_when_blocks_do_not(rankknot(
-        &[2, 4],
-        BlockConfig::block_size(4, 1),
-    ));
-    pending_rows_move_with_elements_when_blocks_do_not(tdigest(
+    pending_rows_move_with_elements_when_blocks_do_not(digest_with(
         &[2, 4],
         BlockConfig::block_size(4, 1),
     ));
 }
 
-fn invalid_axes_leave_the_digest_unchanged<K: DigestKernel<f32>>(mut digest: TensorDigest<f32, K>) {
+fn invalid_axes_leave_the_digest_unchanged(mut digest: TensorDigest<f32>) {
     let sample: Vec<f32> = (0..6).map(|value| value as f32).collect();
     digest.update(&sample).unwrap();
     for axes in [&[0][..], &[0, 0], &[0, 2], &[-3, 0], &[0, 1, 0]] {
@@ -172,8 +148,7 @@ fn invalid_axes_leave_the_digest_unchanged<K: DigestKernel<f32>>(mut digest: Ten
 
 #[test]
 fn invalid_axes_are_rejected_without_changes() {
-    invalid_axes_leave_the_digest_unchanged(rankknot(&[2, 3], BlockConfig::Elementwise));
-    invalid_axes_leave_the_digest_unchanged(tdigest(&[2, 3], BlockConfig::Elementwise));
+    invalid_axes_leave_the_digest_unchanged(digest_with(&[2, 3], BlockConfig::Elementwise));
 }
 
 #[test]
@@ -184,7 +159,7 @@ fn scalar_and_empty_digests_permute() {
     assert_eq!(scalar.quantile(0.5), vec![7.0]);
     assert!(scalar.permute(&[0]).is_err());
 
-    let mut empty = TensorDigest::<f32, TDigest>::new(&[0, 4]);
+    let mut empty = TensorDigest::<f32>::new(&[0, 4]);
     empty.permute(&[1, 0]).unwrap();
     assert_eq!(empty.shape(), &[4, 0]);
     assert_eq!(empty.block_count(), 0);
@@ -192,14 +167,13 @@ fn scalar_and_empty_digests_permute() {
 
 #[test]
 fn permuted_digests_survive_a_snapshot() {
-    let mut digest = rankknot(&[2, 8], BlockConfig::blocks_per_axis(2, 1));
+    let mut digest = digest_with(&[2, 8], BlockConfig::blocks_per_axis(2, 1));
     digest
         .update(&(0..16).map(|value| value as f32).collect::<Vec<_>>())
         .unwrap();
     digest.permute(&[1, 0]).unwrap();
     let expected = digest.quantile(0.5);
-    let mut restored =
-        TensorDigest::<f32, RankKnot>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
+    let mut restored = TensorDigest::<f32>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.shape(), &[8, 2]);
     assert_eq!(
         restored.block_config(),
@@ -210,9 +184,7 @@ fn permuted_digests_survive_a_snapshot() {
 
 /// A permuted digest must match a fresh digest built in the permuted layout and fed the
 /// transposed samples, including blocks along non-trivial axes and rows still buffered.
-fn matches_fresh_digest<K: DigestKernel<f32>>(
-    make: impl Fn(&[usize], BlockConfig) -> TensorDigest<f32, K>,
-) {
+fn matches_fresh_digest(make: impl Fn(&[usize], BlockConfig) -> TensorDigest<f32>) {
     let cases: [(&[usize], BlockConfig, &[isize]); 6] = [
         (&[2, 3, 8], BlockConfig::block_size(4, 2), &[2, 0, 1]),
         (&[2, 3, 8], BlockConfig::block_size(4, 2), &[1, 2, 0]),
@@ -271,6 +243,5 @@ fn matches_fresh_digest<K: DigestKernel<f32>>(
 
 #[test]
 fn permuted_digest_equals_a_fresh_digest_fed_transposed_samples() {
-    matches_fresh_digest(rankknot);
-    matches_fresh_digest(tdigest);
+    matches_fresh_digest(digest_with);
 }

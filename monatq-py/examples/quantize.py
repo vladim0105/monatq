@@ -2,7 +2,7 @@
 PyTorch PT2E quantization using a monatq-backed observer.
 
 MonatqObserver replaces the standard MinMaxObserver in a PT2E calibration
-workflow. Instead of tracking a fixed-size histogram, it uses a T-Digest
+workflow. Instead of tracking a fixed-size histogram, it uses a RankKnot digest
 (via monatq.TensorDigest) to estimate the activation range at an arbitrary
 clip_percentile — more memory-efficient and accurate in the tails.
 
@@ -113,7 +113,7 @@ class MonatqObserver(_ObserverBase):
         x_cpu = x.detach().cpu().float().contiguous().view(-1)
         if self._digest is None:
             self._digest = TensorDigest(
-                [x_cpu.numel()], kernel="tdigest", compression=100
+                [x_cpu.numel()]
             )
         self._digest.update(x_cpu)
         return x

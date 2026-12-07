@@ -1,42 +1,36 @@
-use monatq::{BlockConfig, DigestKernel, RankKnot, RankKnotConfig, TDigest, TensorDigest};
+use monatq::{BlockConfig, RankKnotConfig, TensorDigest};
 
-fn test_merge_for_kernel<K: DigestKernel<f32>>() {
-    let mut a = TensorDigest::<f32, K>::new(&[2, 2]);
-    let mut b = TensorDigest::<f32, K>::new(&[2, 2]);
+#[test]
+fn merge_combines_digests() {
+    let mut a = TensorDigest::<f32>::new(&[2, 2]);
+    let mut b = TensorDigest::<f32>::new(&[2, 2]);
     for i in 0..1_000 {
         let x = i as f32 / 1_000.0; // U(0, 1)
         a.update(&[x, x + 10.0, 0.0, -x]).unwrap();
         b.update(&[x + 1.0, x + 11.0, 1.0, -(x + 1.0)]).unwrap();
     }
     a.merge(&mut b).unwrap();
-    // Union of U(0, 1) and U(1, 2) is U(0, 2) -> median ~ 1.0
     let q50 = a.quantile(0.5);
     assert!((q50[0] - 1.0).abs() < 0.03, "pos 0 median {}", q50[0]);
     assert!((q50[1] - 11.0).abs() < 0.03, "pos 1 median {}", q50[1]);
     assert!((q50[3] + 1.0).abs() < 0.03, "pos 3 median {}", q50[3]);
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
-    // Mismatched shape or block layout must fail without mutating `a`.
-    let mut wrong_shape = TensorDigest::<f32, K>::new(&[4]);
+    let mut wrong_shape = TensorDigest::<f32>::new(&[4]);
     let err = a.merge(&mut wrong_shape).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
     let mut wrong_blocks =
-        TensorDigest::<f32, K>::with_blocks(&[2, 2], BlockConfig::block_size(2, 1)).unwrap();
+        TensorDigest::<f32>::with_blocks(&[2, 2], BlockConfig::block_size(2, 1)).unwrap();
     let err = a.merge(&mut wrong_blocks).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
 }
 
 #[test]
-fn merge_combines_digests_on_both_kernels() {
-    test_merge_for_kernel::<RankKnot>();
-    test_merge_for_kernel::<TDigest>();
-}
-
-fn test_update_batch_for_kernel<K: DigestKernel<f32>>() {
-    let mut single = TensorDigest::<f32, K>::new(&[4]);
-    let mut batched = TensorDigest::<f32, K>::new(&[4]);
+fn update_batch_matches_single_updates() {
+    let mut single = TensorDigest::<f32>::new(&[4]);
+    let mut batched = TensorDigest::<f32>::new(&[4]);
     let mut all = Vec::new();
     for i in 0..500 {
         let row = [
@@ -48,7 +42,6 @@ fn test_update_batch_for_kernel<K: DigestKernel<f32>>() {
         single.update(&row).unwrap();
         all.extend_from_slice(&row);
     }
-    // Split into uneven batches: 3 rows, 400 rows (direct), 97 rows.
     batched.update_batch(&all[..3 * 4]).unwrap();
     batched.update_batch(&all[3 * 4..403 * 4]).unwrap();
     batched.update_batch(&all[403 * 4..]).unwrap();
@@ -62,7 +55,6 @@ fn test_update_batch_for_kernel<K: DigestKernel<f32>>() {
         }
     }
 
-    // Misaligned batch length must fail with ShapeMismatch without mutating state.
     let err = batched.update_batch(&[1.0, 2.0, 3.0]).unwrap_err();
     assert!(
         matches!(err, monatq::Error::ShapeMismatch { expected: 4, actual: 3 }),
@@ -71,15 +63,9 @@ fn test_update_batch_for_kernel<K: DigestKernel<f32>>() {
 }
 
 #[test]
-fn update_batch_matches_single_updates_on_both_kernels() {
-    test_update_batch_for_kernel::<RankKnot>();
-    test_update_batch_for_kernel::<TDigest>();
-}
-
-#[test]
-fn update_batch_rejects_nan_atomically_on_rankknot() {
+fn update_batch_rejects_nan_atomically() {
     let mut td =
-        TensorDigest::<f32, RankKnot>::with_config(&[2], RankKnotConfig { buffer_capacity: 4 });
+        TensorDigest::<f32>::with_config(&[2], RankKnotConfig { buffer_capacity: 4 });
     td.update_batch(&[1.0, 2.0, 3.0, 4.0]).unwrap();
     let err = td
         .update_batch(&[5.0, 6.0, 7.0, f32::NAN])
@@ -88,13 +74,11 @@ fn update_batch_rejects_nan_atomically_on_rankknot() {
     assert_eq!(td.sample_count(), 2);
 }
 
-fn test_merge_axis_for_kernel<K: DigestKernel<f32>>() {
-    // Shape [2, 3, 2]: merge axis 1 (or -2) -> [2, 2].
-    let mut td = TensorDigest::<f32, K>::new(&[2, 3, 2]);
+#[test]
+fn merge_axis_reduces_selected_dimension() {
+    let mut td = TensorDigest::<f32>::new(&[2, 3, 2]);
     for i in 0..600 {
-        let x = i as f32 / 600.0; // U(0, 1)
-        // For outer=0: axis1 values cover U(0,1), U(1,2), U(2,3) -> merged is U(0,3), median ~ 1.5
-        // For outer=1: axis1 values cover U(10,11), U(11,12), U(12,13) -> merged is U(10,13), median ~ 11.5
+        let x = i as f32 / 600.0;
         let sample = [
             x,
             x + 100.0,
@@ -121,8 +105,7 @@ fn test_merge_axis_for_kernel<K: DigestKernel<f32>>() {
     assert!((q50[2] - 11.5).abs() < 0.05, "q50[2]={}", q50[2]);
     assert!((q50[3] - 201.5).abs() < 0.05, "q50[3]={}", q50[3]);
 
-    // Merging the only axis of a 1D digest yields shape [1].
-    let mut one_d = TensorDigest::<f32, K>::new(&[4]);
+    let mut one_d = TensorDigest::<f32>::new(&[4]);
     for i in 0..400 {
         let x = i as f32 / 400.0;
         one_d.update(&[x, x + 1.0, x + 2.0, x + 3.0]).unwrap();
@@ -131,7 +114,6 @@ fn test_merge_axis_for_kernel<K: DigestKernel<f32>>() {
     assert_eq!(collapsed.shape(), &[1]);
     assert!((collapsed.quantile(0.5)[0] - 2.0).abs() < 0.05);
 
-    // Out-of-range axis returns InvalidConfig.
     assert!(matches!(
         td.merge_axis(3),
         Err(monatq::Error::InvalidConfig { .. })
@@ -143,23 +125,16 @@ fn test_merge_axis_for_kernel<K: DigestKernel<f32>>() {
 }
 
 #[test]
-fn merge_axis_reduces_selected_dimension_on_both_kernels() {
-    test_merge_axis_for_kernel::<RankKnot>();
-    test_merge_axis_for_kernel::<TDigest>();
-}
-
-fn test_cdf_and_quantile_into<K: DigestKernel<f32>>() {
-    let mut td = TensorDigest::<f32, K>::new(&[2]);
-    // Empty digest returns 0.0 for CDF.
+fn cdf_and_quantile_into_work() {
+    let mut td = TensorDigest::<f32>::new(&[2]);
     assert_eq!(td.cdf(0.0), vec![0.0, 0.0]);
 
     for i in 0..2_000 {
-        let u = i as f32 / 2_000.0; // U(0, 1)
+        let u = i as f32 / 2_000.0;
         let atom = if i < 1_000 { 0.0 } else { 10.0 };
         td.update(&[u, atom]).unwrap();
     }
 
-    // CDF on U(0, 1)
     assert_eq!(td.cdf(-1.0)[0], 0.0);
     assert_eq!(td.cdf(2.0)[0], 1.0);
     assert!(td.cdf(f32::NAN)[0].is_nan());
@@ -168,7 +143,6 @@ fn test_cdf_and_quantile_into<K: DigestKernel<f32>>() {
         assert!((p - x).abs() < 0.02, "cdf({x}) = {p}");
     }
 
-    // cell_cdf matches cdf and is monotone.
     let xs = [-1.0, 0.0, 0.25, 0.5, 0.75, 1.0, 2.0];
     let cell = td.cell_cdf(0, &xs).unwrap();
     assert!(cell.windows(2).all(|w| w[0] <= w[1]));
@@ -177,7 +151,6 @@ fn test_cdf_and_quantile_into<K: DigestKernel<f32>>() {
     }
     assert!(td.cell_cdf(99, &xs).is_err());
 
-    // quantile_into matches quantile and rejects wrong output buffer length.
     let mut buf = vec![0.0_f32; 2];
     td.quantile_into(0.75, &mut buf).unwrap();
     assert_eq!(buf, td.quantile(0.75));
@@ -188,14 +161,8 @@ fn test_cdf_and_quantile_into<K: DigestKernel<f32>>() {
 }
 
 #[test]
-fn cdf_and_quantile_into_work_on_both_kernels() {
-    test_cdf_and_quantile_into::<RankKnot>();
-    test_cdf_and_quantile_into::<TDigest>();
-}
-
-#[test]
 fn cell_knots_exports_ordered_weighted_support() {
-    let mut td = TensorDigest::<f32, RankKnot>::new(&[2]);
+    let mut td = TensorDigest::<f32>::new(&[2]);
     assert!(td.cell_knots(0).unwrap().is_empty());
     for i in 0..1_000 {
         let v0 = if i < 600 { 0.0 } else { (i - 599) as f32 };
