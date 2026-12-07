@@ -195,20 +195,34 @@ impl Inner {
     fn flush(&mut self) {
         dispatch!(self, d => d.flush())
     }
-    fn quantile(&mut self, q: f32) -> Vec<f32> {
+    fn quantile(&self, q: f32) -> Vec<f32> {
         dispatch!(self, d => d.quantile(q))
     }
-    fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
+    fn quantiles(&self, qs: &[f32]) -> Vec<Vec<f32>> {
         dispatch!(self, d => d.quantiles(qs))
     }
-    fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> monatq::Result<Vec<f32>> {
-        self.flush();
+    fn cell_quantiles(&self, idx: usize, qs: &[f32]) -> monatq::Result<Vec<f32>> {
         dispatch!(self, d => d.cell_quantiles(idx, qs))
     }
-    fn analyze(&mut self) -> Vec<monatq::Distribution> {
+    fn abs_quantile(&self, q: f32) -> Vec<f32> {
+        dispatch!(self, d => d.abs_quantile(q))
+    }
+    fn cell_abs_quantile(&self, idx: usize, q: f32) -> monatq::Result<f32> {
+        dispatch!(self, d => d.cell_abs_quantile(idx, q))
+    }
+    fn quantization_mse(
+        &self,
+        scales: &[f32],
+        zero_points: &[f32],
+        qmin: i32,
+        qmax: i32,
+    ) -> monatq::Result<Vec<f32>> {
+        dispatch!(self, d => d.quantization_mse(scales, zero_points, qmin, qmax))
+    }
+    fn analyze(&self) -> Vec<monatq::Distribution> {
         dispatch!(self, d => d.analyze())
     }
-    fn merge(&mut self, other: &mut Self) -> PyResult<()> {
+    fn merge(&mut self, other: &Self) -> PyResult<()> {
         match (self, other) {
             (Inner::F32(a), Inner::F32(b)) => a.merge(b).map_err(to_py_err),
             (Inner::I32(a), Inner::I32(b)) => a.merge(b).map_err(to_py_err),
@@ -219,29 +233,82 @@ impl Inner {
             ))),
         }
     }
-    fn coarsen(&mut self, blocks: monatq::BlockConfig) -> monatq::Result<Self> {
+    fn coarsen(&self, blocks: monatq::BlockConfig) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.coarsen(blocks)?))
     }
-    fn merge_cells(&mut self, indices: &[usize]) -> monatq::Result<Self> {
+    fn merge_axes(&self, axes: &[isize]) -> monatq::Result<Self> {
+        Ok(dispatch_rewrap!(self, d => d.merge_axes(axes)?))
+    }
+    fn slice(&self, axis: isize, range: std::ops::Range<usize>) -> monatq::Result<Self> {
+        Ok(dispatch_rewrap!(self, d => d.slice(axis, range)?))
+    }
+    fn split(&self, axis: isize, sizes: &[usize]) -> monatq::Result<Vec<Self>> {
+        match self {
+            Inner::F32(d) => Ok(d.split(axis, sizes)?.into_iter().map(Inner::F32).collect()),
+            Inner::I32(d) => Ok(d.split(axis, sizes)?.into_iter().map(Inner::I32).collect()),
+        }
+    }
+    fn concat(items: &[&Self], axis: isize) -> PyResult<Self> {
+        let Some(first) = items.first() else {
+            return Err(PyValueError::new_err(
+                "invalid configuration for digests: must provide at least one digest to concat",
+            ));
+        };
+        match first {
+            Inner::F32(_) => {
+                let mut refs = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Inner::F32(d) => refs.push(d),
+                        Inner::I32(_) => {
+                            return Err(PyValueError::new_err(
+                                "cannot concat digests with different dtypes",
+                            ));
+                        }
+                    }
+                }
+                monatq::TensorDigest::concat(&refs, axis)
+                    .map(Inner::F32)
+                    .map_err(to_py_err)
+            }
+            Inner::I32(_) => {
+                let mut refs = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Inner::I32(d) => refs.push(d),
+                        Inner::F32(_) => {
+                            return Err(PyValueError::new_err(
+                                "cannot concat digests with different dtypes",
+                            ));
+                        }
+                    }
+                }
+                monatq::TensorDigest::concat(&refs, axis)
+                    .map(Inner::I32)
+                    .map_err(to_py_err)
+            }
+        }
+    }
+    fn merge_cells(&self, indices: &[usize]) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.merge_cells(indices)?))
     }
-    fn merge_channels(&mut self, channel_indices: &[usize]) -> monatq::Result<Self> {
+    fn merge_channels(&self, channel_indices: &[usize]) -> monatq::Result<Self> {
         Ok(dispatch_rewrap!(self, d => d.merge_channels(channel_indices)?))
     }
-    fn merge_all(&mut self) -> Self {
+    fn merge_all(&self) -> Self {
         dispatch_rewrap!(self, d => d.merge_all())
     }
-    fn without_zeros(&mut self) -> Self {
+    fn without_zeros(&self) -> Self {
         dispatch_rewrap!(self, d => d.without_zeros())
     }
-    fn save(&mut self, path: &str) -> monatq::Result<()> {
+    fn save(&self, path: &str) -> monatq::Result<()> {
         dispatch!(self, d => d.save(path))
     }
     #[allow(clippy::wrong_self_convention)]
-    fn to_bytes(&mut self) -> monatq::Result<Vec<u8>> {
+    fn to_bytes(&self) -> monatq::Result<Vec<u8>> {
         dispatch!(self, d => d.to_bytes())
     }
-    fn visualize_until(&mut self, stop: &AtomicBool) -> monatq::Result<()> {
+    fn visualize_until(&self, stop: &AtomicBool) -> monatq::Result<()> {
         dispatch!(self, d => d.visualize_until(stop))
     }
 }
@@ -494,19 +561,39 @@ impl PyTensorDigest {
         self.inner.flush()
     }
 
-    fn quantile(&mut self, q: f32) -> Vec<f32> {
+    fn quantile(&self, q: f32) -> Vec<f32> {
         self.inner.quantile(q)
     }
 
-    fn quantiles(&mut self, qs: Vec<f32>) -> Vec<Vec<f32>> {
+    fn quantiles(&self, qs: Vec<f32>) -> Vec<Vec<f32>> {
         self.inner.quantiles(&qs)
     }
 
-    fn cell_quantiles(&mut self, idx: usize, qs: Vec<f32>) -> PyResult<Vec<f32>> {
+    fn cell_quantiles(&self, idx: usize, qs: Vec<f32>) -> PyResult<Vec<f32>> {
         self.inner.cell_quantiles(idx, &qs).map_err(to_py_err)
     }
 
-    fn analyze(&mut self) -> Vec<String> {
+    fn abs_quantile(&self, q: f32) -> Vec<f32> {
+        self.inner.abs_quantile(q)
+    }
+
+    fn cell_abs_quantile(&self, idx: usize, q: f32) -> PyResult<f32> {
+        self.inner.cell_abs_quantile(idx, q).map_err(to_py_err)
+    }
+
+    fn quantization_mse(
+        &self,
+        scales: Vec<f32>,
+        zero_points: Vec<f32>,
+        qmin: i32,
+        qmax: i32,
+    ) -> PyResult<Vec<f32>> {
+        self.inner
+            .quantization_mse(&scales, &zero_points, qmin, qmax)
+            .map_err(to_py_err)
+    }
+
+    fn analyze(&self) -> Vec<String> {
         self.inner
             .analyze()
             .iter()
@@ -518,13 +605,13 @@ impl PyTensorDigest {
     ///
     /// Every block of `other` must be wholly contained within a single block of `self`
     /// (identical layouts, equivalent partitions, or finer-into-coarser refinements).
-    fn merge(&mut self, mut other: PyRefMut<'_, PyTensorDigest>) -> PyResult<()> {
-        self.inner.merge(&mut other.inner)
+    fn merge(&mut self, other: PyRef<'_, PyTensorDigest>) -> PyResult<()> {
+        self.inner.merge(&other.inner)
     }
 
     /// Return a new digest with the same tensor shape and a coarser (or equivalent) block
     /// grouping by pooling blocks together.
-    fn coarsen(&mut self, blocks: PyRef<'_, PyBlockConfig>) -> PyResult<PyTensorDigest> {
+    fn coarsen(&self, blocks: PyRef<'_, PyBlockConfig>) -> PyResult<PyTensorDigest> {
         Ok(PyTensorDigest {
             inner: self
                 .inner
@@ -533,13 +620,47 @@ impl PyTensorDigest {
         })
     }
 
-    fn merge_cells(&mut self, indices: Vec<usize>) -> PyResult<PyTensorDigest> {
+    /// Reduce all specified `axes` of `block_shape` in a single pass.
+    fn merge_axes(&self, axes: Vec<isize>) -> PyResult<PyTensorDigest> {
+        Ok(PyTensorDigest {
+            inner: self.inner.merge_axes(&axes).map_err(to_py_err)?,
+        })
+    }
+
+    /// Extract an exact (zero-recompression) slice along `axis` over `[start, end)`.
+    fn slice(&self, axis: isize, start: usize, end: usize) -> PyResult<PyTensorDigest> {
+        Ok(PyTensorDigest {
+            inner: self.inner.slice(axis, start..end).map_err(to_py_err)?,
+        })
+    }
+
+    /// Split along `axis` into contiguous slices of lengths `sizes` without recompression.
+    fn split(&self, axis: isize, sizes: Vec<usize>) -> PyResult<Vec<PyTensorDigest>> {
+        Ok(self
+            .inner
+            .split(axis, &sizes)
+            .map_err(to_py_err)?
+            .into_iter()
+            .map(|inner| PyTensorDigest { inner })
+            .collect())
+    }
+
+    /// Concatenate digests along `axis` without recompression.
+    #[staticmethod]
+    fn concat(digests: Vec<PyRef<'_, PyTensorDigest>>, axis: isize) -> PyResult<PyTensorDigest> {
+        let refs: Vec<&Inner> = digests.iter().map(|d| &d.inner).collect();
+        Ok(PyTensorDigest {
+            inner: Inner::concat(&refs, axis)?,
+        })
+    }
+
+    fn merge_cells(&self, indices: Vec<usize>) -> PyResult<PyTensorDigest> {
         Ok(PyTensorDigest {
             inner: self.inner.merge_cells(&indices).map_err(to_py_err)?,
         })
     }
 
-    fn merge_channels(&mut self, channel_indices: Vec<usize>) -> PyResult<PyTensorDigest> {
+    fn merge_channels(&self, channel_indices: Vec<usize>) -> PyResult<PyTensorDigest> {
         Ok(PyTensorDigest {
             inner: self
                 .inner
@@ -548,7 +669,7 @@ impl PyTensorDigest {
         })
     }
 
-    fn merge_all(&mut self) -> PyTensorDigest {
+    fn merge_all(&self) -> PyTensorDigest {
         PyTensorDigest {
             inner: self.inner.merge_all(),
         }
@@ -558,19 +679,19 @@ impl PyTensorDigest {
     ///
     /// Quantiles of the result describe the nonzero subpopulation; `count` is unchanged and
     /// no longer matches it.
-    fn without_zeros(&mut self) -> PyTensorDigest {
+    fn without_zeros(&self) -> PyTensorDigest {
         PyTensorDigest {
             inner: self.inner.without_zeros(),
         }
     }
 
-    fn save(&mut self, path: &str) -> PyResult<()> {
+    fn save(&self, path: &str) -> PyResult<()> {
         self.inner.save(path).map_err(to_py_err)
     }
 
     /// Serialize to a `bytes` snapshot. Pairs with `from_bytes`.
     #[allow(clippy::wrong_self_convention)]
-    fn to_bytes<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
         let bytes = self.inner.to_bytes().map_err(to_py_err)?;
         Ok(pyo3::types::PyBytes::new(py, &bytes))
     }
@@ -589,7 +710,7 @@ impl PyTensorDigest {
         Ok(PyTensorDigest { inner })
     }
 
-    fn visualize(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn visualize(&self, py: Python<'_>) -> PyResult<()> {
         let stop = AtomicBool::new(false);
 
         let result = py.detach(|| {

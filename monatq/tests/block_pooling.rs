@@ -52,7 +52,7 @@ fn pools_nonlast_axis_and_partial_tail_across_updates() {
         Err(Error::IndexOutOfBounds { .. })
     ));
 
-    let mut merged = d.merge_cells(&[0, 2]).unwrap();
+    let merged = d.merge_cells(&[0, 2]).unwrap();
     assert_eq!(merged.shape(), &[1]);
     assert_eq!(merged.block_shape(), &[1]);
     assert_eq!(merged.total_weight(0).unwrap(), 15);
@@ -66,7 +66,7 @@ fn pools_nonlast_axis_and_partial_tail_across_updates() {
 fn scalar_snapshots_remain_supported() {
     let mut d = TensorDigest::<f32>::new(&[]);
     d.update(&[7.0]).unwrap();
-    let mut restored = TensorDigest::<f32>::from_bytes(&d.to_bytes().unwrap()).unwrap();
+    let restored = TensorDigest::<f32>::from_bytes(&d.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.shape(), &[]);
     assert_eq!(restored.quantile(0.5), vec![7.0]);
 }

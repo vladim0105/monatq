@@ -22,12 +22,12 @@ fn temp_path(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn file_roundtrip() {
-    let mut original = make_f32_digest();
+    let original = make_f32_digest();
     let expected = original.quantiles(&[0.1, 0.5, 0.9]);
     let path = temp_path("file_roundtrip");
 
     original.save(&path).expect("save failed");
-    let mut loaded = TensorDigest::<f32>::load(&path).expect("load failed");
+    let loaded = TensorDigest::<f32>::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
 
     assert_eq!(loaded.shape(), original.shape());
@@ -37,19 +37,19 @@ fn file_roundtrip() {
 
 #[test]
 fn runtime_dtype_autodetection_from_bytes() {
-    let mut f32_digest = make_f32_digest();
+    let f32_digest = make_f32_digest();
     let f32_bytes = f32_digest.to_bytes().expect("f32 serialization failed");
     match monatq::from_bytes(&f32_bytes).expect("f32 autodetection failed") {
-        AnyTensorDigest::F32(mut loaded) => {
+        AnyTensorDigest::F32(loaded) => {
             assert_eq!(loaded.quantile(0.5), f32_digest.quantile(0.5));
         }
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
     }
 
-    let mut i32_digest = make_i32_digest();
+    let i32_digest = make_i32_digest();
     let i32_bytes = i32_digest.to_bytes().expect("i32 serialization failed");
     match monatq::from_bytes(&i32_bytes).expect("i32 autodetection failed") {
-        AnyTensorDigest::I32(mut loaded) => {
+        AnyTensorDigest::I32(loaded) => {
             assert_eq!(loaded.quantile(0.5), i32_digest.quantile(0.5));
         }
         other => panic!("expected i32 snapshot, got {}", other.dtype_name()),
@@ -58,13 +58,13 @@ fn runtime_dtype_autodetection_from_bytes() {
 
 #[test]
 fn file_and_bytes_formats_are_cross_compatible() {
-    let mut original = make_f32_digest();
+    let original = make_f32_digest();
     let expected = original.quantile(0.5);
     let path = temp_path("cross_compatible");
 
     original.save(&path).expect("save failed");
     let file_bytes = std::fs::read(&path).expect("read failed");
-    let mut loaded_from_file_bytes =
+    let loaded_from_file_bytes =
         TensorDigest::<f32>::from_bytes(&file_bytes).expect("from_bytes failed");
     assert_eq!(loaded_from_file_bytes.quantile(0.5), expected);
 
@@ -73,30 +73,28 @@ fn file_and_bytes_formats_are_cross_compatible() {
     let loaded_from_memory_bytes = monatq::load(&path).expect("load failed");
     std::fs::remove_file(&path).ok();
     match loaded_from_memory_bytes {
-        AnyTensorDigest::F32(mut loaded) => assert_eq!(loaded.quantile(0.5), expected),
+        AnyTensorDigest::F32(loaded) => assert_eq!(loaded.quantile(0.5), expected),
         other => panic!("expected f32 snapshot, got {}", other.dtype_name()),
     }
 }
 
 #[test]
-fn to_bytes_flushes_pending_data() {
+fn to_bytes_includes_pending_data() {
     let mut digest = TensorDigest::<f32>::new(&[1]);
     for value in 0..10 {
         digest.update(&[value as f32]).unwrap();
     }
-    assert_eq!(digest.total_weight(0).unwrap(), 0);
-
-    let bytes = digest.to_bytes().expect("serialization failed");
     assert_eq!(digest.total_weight(0).unwrap(), 10);
 
-    let mut loaded = TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
+    let bytes = digest.to_bytes().expect("serialization failed");
+    let loaded = TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
     assert_eq!(loaded.total_weight(0).unwrap(), 10);
     assert_eq!(loaded.quantile(0.5), digest.quantile(0.5));
 }
 
 #[test]
 fn typed_from_bytes_rejects_dtype_mismatch() {
-    let mut digest = make_f32_digest();
+    let digest = make_f32_digest();
     let bytes = digest.to_bytes().expect("serialization failed");
     let error =
         TensorDigest::<i32>::from_bytes(&bytes).expect_err("expected a dtype mismatch");
@@ -128,7 +126,7 @@ fn invalid_byte_inputs_are_rejected() {
         "unexpected error: {unknown_error}"
     );
 
-    let mut valid_digest = make_f32_digest();
+    let valid_digest = make_f32_digest();
     let mut truncated = valid_digest.to_bytes().expect("serialization failed");
     truncated.truncate(truncated.len() / 2);
     let truncated_error = TensorDigest::<f32>::from_bytes(&truncated)
@@ -198,6 +196,7 @@ where
             for step in 0..initial_samples {
                 original.update(&row(step)).unwrap();
             }
+            original.flush();
             let bytes = original.to_bytes().unwrap();
             let mut restored = TensorDigest::<T>::from_bytes(&bytes).unwrap();
             assert_eq!(restored.shape(), original.shape());

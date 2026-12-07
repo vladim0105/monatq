@@ -12,13 +12,13 @@ static HTML: &str = include_str!("frontend.html");
 
 /// Start a blocking HTTP visualizer on `127.0.0.1:{MONATQ_PORT}` (default 7777).
 /// Calls `analyze()` internally before serving.
-pub(crate) fn serve<T: TensorValue>(digest: &mut TensorDigest<T>) -> crate::Result<()> {
+pub(crate) fn serve<T: TensorValue>(digest: &TensorDigest<T>) -> crate::Result<()> {
     let stop = AtomicBool::new(false);
     serve_until(digest, &stop)
 }
 
 pub(crate) fn serve_until<T: TensorValue>(
-    digest: &mut TensorDigest<T>,
+    digest: &TensorDigest<T>,
     stop: &AtomicBool,
 ) -> crate::Result<()> {
     let port = std::env::var("MONATQ_PORT").unwrap_or_else(|_| "7777".to_string());
@@ -50,7 +50,7 @@ fn handle<T: TensorValue>(
     stream: &std::net::TcpStream,
     shape: &[usize],
     distributions: &[Distribution],
-    digest: &mut TensorDigest<T>,
+    digest: &TensorDigest<T>,
 ) {
     let (method, path, query, body_bytes) = match parse_http_request(stream) {
         Some(r) => r,
@@ -331,7 +331,7 @@ fn json_escape(text: &str) -> String {
 }
 
 fn json_digest_cell<T: TensorValue>(
-    digest: &mut TensorDigest<T>,
+    digest: &TensorDigest<T>,
     dist: Distribution,
     label: &str,
     q_lo: f32,
@@ -364,7 +364,7 @@ fn json_digest_cell<T: TensorValue>(
 }
 
 fn json_cell<T: TensorValue>(
-    digest: &mut TensorDigest<T>,
+    digest: &TensorDigest<T>,
     distributions: &[Distribution],
     idx: usize,
     q_lo: f32,
@@ -375,13 +375,13 @@ fn json_cell<T: TensorValue>(
         .get(idx)
         .copied()
         .unwrap_or(Distribution::Normal);
-    let mut single = digest.merge_cells(&[idx])?;
-    let mut filtered = if exclude_zero {
+    let single = digest.merge_cells(&[idx])?;
+    let filtered = if exclude_zero {
         single.without_zeros()
     } else {
         single
     };
-    json_digest_cell(&mut filtered, dist, "cell", q_lo, q_hi)
+    json_digest_cell(&filtered, dist, "cell", q_lo, q_hi)
 }
 
 fn json_digest_merged<T: TensorValue>(
@@ -398,7 +398,7 @@ fn json_digest_merged<T: TensorValue>(
         .into_iter()
         .next()
         .unwrap_or(Distribution::Unknown);
-    json_digest_cell(&mut merged, dist, "merged", q_lo, q_hi)
+    json_digest_cell(&merged, dist, "merged", q_lo, q_hi)
 }
 
 #[cfg(test)]
@@ -416,12 +416,12 @@ mod tests {
         client.write_all(request.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let mut digest = TensorDigest::<f32>::with_layout(
+        let digest = TensorDigest::<f32>::with_layout(
             crate::block::BlockLayout::default_for(shape),
             crate::RankKnotConfig::default(),
         );
         let distributions = vec![Distribution::Normal; shape.iter().product()];
-        handle(&server, shape, &distributions, &mut digest);
+        handle(&server, shape, &distributions, &digest);
         drop(server);
 
         let mut response = String::new();
@@ -448,7 +448,7 @@ mod tests {
             .unwrap();
         let shape = digest.block_shape().to_vec();
         let distributions = digest.analyze();
-        handle(&server, &shape, &distributions, &mut digest);
+        handle(&server, &shape, &distributions, &digest);
         drop(server);
 
         let mut response = String::new();

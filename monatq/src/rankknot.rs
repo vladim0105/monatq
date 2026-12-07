@@ -124,6 +124,168 @@ pub(crate) struct RankKnotState {
     max: f32,
 }
 
+/// Borrowed or materialized flushed summary state for read-only (`&self`) queries.
+///
+/// When `n_buffered == 0` (the normal post-calibration state), this borrows `&self.states`
+/// directly with zero allocation and zero synchronization. When buffered rows are pending,
+/// it materializes a temporary flushed view without mutating `self`.
+enum FlushedStates<'a> {
+    Borrowed {
+        states: &'a [RankKnotState],
+        overflow_weights: &'a [(usize, u64)],
+        sample_count: u64,
+    },
+    Owned {
+        states: Vec<RankKnotState>,
+        overflow_weights: Vec<(usize, u64)>,
+        sample_count: u64,
+    },
+}
+
+impl<'a> FlushedStates<'a> {
+    #[inline]
+    fn states(&self) -> &[RankKnotState] {
+        match self {
+            Self::Borrowed { states, .. } => states,
+            Self::Owned { states, .. } => states,
+        }
+    }
+
+    #[inline]
+    fn overflow_weights(&self) -> &[(usize, u64)] {
+        match self {
+            Self::Borrowed {
+                overflow_weights, ..
+            } => overflow_weights,
+            Self::Owned {
+                overflow_weights, ..
+            } => overflow_weights,
+        }
+    }
+
+    #[inline]
+    fn sample_count(&self) -> u64 {
+        match self {
+            Self::Borrowed { sample_count, .. } => *sample_count,
+            Self::Owned { sample_count, .. } => *sample_count,
+        }
+    }
+
+    #[inline]
+    fn observation_weight(&self, pos: usize) -> u64 {
+        overflow_weight_for(self.overflow_weights(), pos)
+            .unwrap_or_else(|| count_total(&self.states()[pos]))
+    }
+
+    fn merge_range_parallel(
+        &self,
+        base: usize,
+        len: usize,
+        index_of: &(impl Fn(usize) -> usize + Sync),
+    ) -> Result<(RankKnotState, u64)> {
+        let mut ranges = [(0_usize, 0_usize); MERGE_FANIN];
+        let mut cursor = 0;
+        for (slot, range) in ranges.iter_mut().enumerate() {
+            let slots_left = MERGE_FANIN - slot;
+            let take = (len - cursor).div_ceil(slots_left);
+            *range = (base + cursor, take);
+            cursor += take;
+        }
+        debug_assert_eq!(cursor, len);
+
+        let parts: Vec<(RankKnotState, u64)> = ranges
+            .par_iter()
+            .map_init(
+                || (Vec::with_capacity(MERGE_ENTRY_BUDGET), [0_usize; RANK_KNOT_K - 1]),
+                |(entries, boundaries), &(chunk_base, chunk_len)| {
+                    self.merge_range(chunk_base, chunk_len, index_of, entries, boundaries)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
+        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+        Ok(compress_support(&parts, &mut entries, &mut boundaries))
+    }
+
+    fn merge_range(
+        &self,
+        base: usize,
+        len: usize,
+        index_of: &impl Fn(usize) -> usize,
+        entries: &mut Vec<Entry>,
+        boundaries: &mut [usize; RANK_KNOT_K - 1],
+    ) -> Result<(RankKnotState, u64)> {
+        let states = self.states();
+        let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
+        if len <= MERGE_FANIN {
+            for (offset, slot) in parts.iter_mut().enumerate().take(len) {
+                let index = index_of(base + offset);
+                check_index(index, states.len())?;
+                *slot = (states[index], self.observation_weight(index));
+            }
+            return Ok(compress_support(&parts[..len], entries, boundaries));
+        }
+
+        let mut cursor = 0;
+        for (slot, part) in parts.iter_mut().enumerate() {
+            let slots_left = MERGE_FANIN - slot;
+            let take = (len - cursor).div_ceil(slots_left);
+            *part = self.merge_range(base + cursor, take, index_of, entries, boundaries)?;
+            cursor += take;
+        }
+        debug_assert_eq!(cursor, len);
+        Ok(compress_support(&parts, entries, boundaries))
+    }
+
+    fn merge_group_into(
+        &self,
+        dst: RankKnotState,
+        w_dst: u64,
+        len: usize,
+        index_of: &impl Fn(usize) -> usize,
+        entries: &mut Vec<Entry>,
+        boundaries: &mut [usize; RANK_KNOT_K - 1],
+    ) -> (RankKnotState, u64) {
+        if w_dst == 0 {
+            return self
+                .merge_range(0, len, index_of, entries, boundaries)
+                .expect("validated coarsen map");
+        }
+        if len < MERGE_FANIN {
+            let states = self.states();
+            let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
+            parts[0] = (dst, w_dst);
+            for (offset, slot) in parts[1..1 + len].iter_mut().enumerate() {
+                let idx = index_of(offset);
+                *slot = (states[idx], self.observation_weight(idx));
+            }
+            return compress_support(&parts[..1 + len], entries, boundaries);
+        }
+        let (other_state, other_w) = self
+            .merge_range(0, len, index_of, entries, boundaries)
+            .expect("validated coarsen map");
+        compress_support(&[(dst, w_dst), (other_state, other_w)], entries, boundaries)
+    }
+}
+
+/// Number of accepted samples, including any still-buffered samples.
+#[inline]
+fn extract_knots(state: &RankKnotState) -> Vec<Knot> {
+    let mut knots = Vec::new();
+    for (i, &count) in state.counts.iter().enumerate() {
+        if count == 0 {
+            break;
+        }
+        knots.push(Knot {
+            value: state.values[i],
+            count,
+            pure: state.pure_mask & (1_u32 << i) != 0,
+        });
+    }
+    knots
+}
+
 const _: () = assert!(std::mem::size_of::<RankKnotState>() == 268);
 
 impl Default for RankKnotState {
@@ -442,10 +604,73 @@ impl<T: TensorValue> TensorDigest<T> {
         *sample_count = sample_count.saturating_add(rows as u64);
     }
 
-    /// Number of accepted samples, including samples flushed for this query.
-    pub fn sample_count(&mut self) -> u64 {
-        self.flush();
-        self.sample_count
+    /// Return a read-only flushed view of all block states (zero-copy when `n_buffered == 0`).
+    fn flushed(&self) -> FlushedStates<'_> {
+        if self.n_buffered == 0 {
+            return FlushedStates::Borrowed {
+                states: &self.states,
+                overflow_weights: &self.overflow_weights,
+                sample_count: self.sample_count,
+            };
+        }
+        let mut states = self.states.clone();
+        let mut overflow_weights = self.overflow_weights.clone();
+        let mut sample_count = self.sample_count;
+        Self::process_batch(
+            &self.layout,
+            &mut states,
+            &mut overflow_weights,
+            &mut sample_count,
+            &self.row_buffer[..self.n_buffered * self.layout.input_numel()],
+            self.n_buffered,
+        );
+        FlushedStates::Owned {
+            states,
+            overflow_weights,
+            sample_count,
+        }
+    }
+
+    /// Return one block's effective state (including any buffered rows) without mutating `self`.
+    fn effective_state(&self, pos: usize) -> RankKnotState {
+        let mut state = self.states[pos];
+        if self.n_buffered == 0 {
+            return state;
+        }
+        let input_numel = self.layout.input_numel();
+        let (start, stride, len) = self.layout.span(pos);
+        let data = &self.row_buffer[..self.n_buffered * input_numel];
+        let values_per_block = self.n_buffered * len;
+        let mut stack_in = [0.0_f32; STACK_TILE_MAX_ROWS];
+        let mut stack_entries = [Entry::ZERO; STACK_ENTRY_CAP];
+        let mut heap_in = Vec::new();
+        let mut heap_entries = Vec::new();
+        let (in_buf, entries): (&mut [f32], &mut [Entry]) =
+            if values_per_block <= STACK_TILE_MAX_ROWS {
+                (&mut stack_in, &mut stack_entries)
+            } else {
+                heap_in.resize(values_per_block, 0.0);
+                heap_entries.resize(RANK_KNOT_K + values_per_block, Entry::ZERO);
+                (&mut heap_in, &mut heap_entries)
+            };
+        let in_len = gather_block(data, input_numel, start, stride, len, in_buf);
+        let incoming = &mut in_buf[..in_len];
+        let mut sortable = Vec::new();
+        sort_f32_total(incoming, &mut sortable);
+        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
+        ingest_sorted_incoming(
+            &mut state,
+            overflow_weight_for(&self.overflow_weights, pos),
+            incoming,
+            entries,
+            &mut boundaries,
+        );
+        state
+    }
+
+    /// Number of accepted samples, including any still-buffered samples.
+    pub fn sample_count(&self) -> u64 {
+        self.sample_count.saturating_add(self.n_buffered as u64)
     }
 
     /// Active [`RankKnotConfig`] for this digest.
@@ -454,50 +679,35 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Minimum for each statistical block, in compact row-major order.
-    pub fn min(&mut self) -> Vec<f32> {
-        self.flush();
-        self.states.iter().map(|state| state.min).collect()
+    pub fn min(&self) -> Vec<f32> {
+        let view = self.flushed();
+        view.states().iter().map(|state| state.min).collect()
     }
 
     /// Maximum for each statistical block, in compact row-major order.
-    pub fn max(&mut self) -> Vec<f32> {
-        self.flush();
-        self.states.iter().map(|state| state.max).collect()
+    pub fn max(&self) -> Vec<f32> {
+        let view = self.flushed();
+        view.states().iter().map(|state| state.max).collect()
     }
 
     /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_min(&mut self, idx: usize) -> Result<f32> {
+    pub fn cell_min(&self, idx: usize) -> Result<f32> {
         check_index(idx, self.layout.block_count())?;
-        self.flush();
-        Ok(self.states[idx].min)
+        Ok(self.effective_state(idx).min)
     }
 
     /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_max(&mut self, idx: usize) -> Result<f32> {
+    pub fn cell_max(&self, idx: usize) -> Result<f32> {
         check_index(idx, self.layout.block_count())?;
-        self.flush();
-        Ok(self.states[idx].max)
+        Ok(self.effective_state(idx).max)
     }
 
     /// Return the active weighted support knots for one atomic block in ascending value order.
     ///
     /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
-    pub fn cell_knots(&mut self, idx: usize) -> Result<Vec<Knot>> {
+    pub fn cell_knots(&self, idx: usize) -> Result<Vec<Knot>> {
         check_index(idx, self.layout.block_count())?;
-        self.flush();
-        let state = &self.states[idx];
-        let mut knots = Vec::new();
-        for (i, &count) in state.counts.iter().enumerate() {
-            if count == 0 {
-                break;
-            }
-            knots.push(Knot {
-                value: state.values[i],
-                count,
-                pure: state.pure_mask & (1_u32 << i) != 0,
-            });
-        }
-        Ok(knots)
+        Ok(extract_knots(&self.effective_state(idx)))
     }
 
     /// Number of atomic blocks per channel in compact block geometry.
@@ -523,9 +733,9 @@ impl<T: TensorValue> TensorDigest<T> {
     /// Scratch is one 32 KiB buffer, reused at every node. A selection of `M` blocks keeps one
     /// fan-in of partial summaries per level and recompresses `ceil(log_F(M))` times along the
     /// longest path, with `F = MERGE_FANIN`.
-    pub fn merge_cells(&mut self, indices: &[usize]) -> Result<Self> {
-        self.flush();
-        self.merge_n(indices.len(), &|offset| indices[offset])
+    pub fn merge_cells(&self, indices: &[usize]) -> Result<Self> {
+        let view = self.flushed();
+        self.merge_n(&view, indices.len(), &|offset| indices[offset])
     }
 
     /// Merge every position of the selected leading-dimension channels into one digest.
@@ -533,7 +743,7 @@ impl<T: TensorValue> TensorDigest<T> {
     /// A "channel" is a contiguous block of `H×W` flat positions; for a 4-D tensor
     /// `[B, C, H, W]` the channel flat index is `b * C + c`. The selected blocks go through
     /// the same balanced compression as [`Self::merge_cells`].
-    pub fn merge_channels(&mut self, channel_indices: &[usize]) -> Result<Self> {
+    pub fn merge_channels(&self, channel_indices: &[usize]) -> Result<Self> {
         let hw = self.spatial_size();
         let mut cells = Vec::with_capacity(channel_indices.len() * hw);
         for &channel in channel_indices {
@@ -557,10 +767,10 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Merge every atomic block exactly once into a scalar digest.
-    pub fn merge_all(&mut self) -> Self {
-        self.flush();
+    pub fn merge_all(&self) -> Self {
+        let view = self.flushed();
         let count = self.layout.block_count();
-        self.merge_n(count, &|offset| offset)
+        self.merge_n(&view, count, &|offset| offset)
             .expect("0..block_count() indices are always in bounds")
     }
 
@@ -571,15 +781,14 @@ impl<T: TensorValue> TensorDigest<T> {
     /// equivalent partitions, or any finer-into-coarser refinement such as elementwise into
     /// blocked or `block_size(4)` into `block_size(8)`).
     ///
-    /// Both digests are flushed first. Fails with [`crate::Error::IncompatibleLayout`] if
-    /// element counts differ or any block of `other` would need to be split, leaving `self`
-    /// unchanged.
-    pub fn merge(&mut self, other: &mut Self) -> Result<()> {
+    /// Fails with [`crate::Error::IncompatibleLayout`] if element counts differ or any block
+    /// of `other` would need to be split, leaving `self` unchanged.
+    pub fn merge(&mut self, other: &Self) -> Result<()> {
         let map = other.layout.coarsen_map(&self.layout, "merge")?;
         self.flush();
-        other.flush();
-        self.merge_mapped(other, &map);
-        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        let other_view = other.flushed();
+        self.merge_mapped(&other_view, &map);
+        self.sample_count = self.sample_count.saturating_add(other_view.sample_count());
         Ok(())
     }
 
@@ -589,31 +798,32 @@ impl<T: TensorValue> TensorDigest<T> {
     /// Fails with [`crate::Error::InvalidConfig`] if `blocks` is invalid for [`Self::shape`],
     /// or [`crate::Error::IncompatibleLayout`] if any existing block would be split across
     /// multiple blocks of `blocks`.
-    pub fn coarsen(&mut self, blocks: BlockConfig) -> Result<Self> {
+    pub fn coarsen(&self, blocks: BlockConfig) -> Result<Self> {
         let target_layout = BlockLayout::new(self.layout.input_shape(), blocks)?;
         let map = self.layout.coarsen_map(&target_layout, "coarsen")?;
-        self.flush();
+        let view = self.flushed();
         let mut out = Self::with_layout(target_layout, self.config);
-        out.sample_count = self.sample_count;
+        out.sample_count = view.sample_count();
         if matches!(map, CoarsenMap::Identity) {
-            out.states.copy_from_slice(&self.states);
-            out.overflow_weights.clone_from(&self.overflow_weights);
+            out.states.copy_from_slice(view.states());
+            out.overflow_weights.extend_from_slice(view.overflow_weights());
             return Ok(out);
         }
-        out.merge_mapped(self, &map);
+        out.merge_mapped(&view, &map);
         Ok(out)
     }
 
-    fn merge_mapped(&mut self, other: &Self, map: &CoarsenMap) {
+    fn merge_mapped(&mut self, other: &FlushedStates<'_>, map: &CoarsenMap) {
         let self_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
-        let other_overflows: &[(usize, u64)] = other.overflow_weights.as_slice();
+        let other_states = other.states();
+        let other_overflows = other.overflow_weights();
         let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
         match map {
             CoarsenMap::Identity => {
                 self.states
                     .par_iter_mut()
-                    .zip(other.states.par_iter())
+                    .zip(other_states.par_iter())
                     .enumerate()
                     .with_min_len(64)
                     .for_each_init(
@@ -697,42 +907,22 @@ impl<T: TensorValue> TensorDigest<T> {
         upsert_overflow_weights(&mut self.overflow_weights, &updates);
     }
 
-    fn merge_group_into(
-        &self,
-        dst: RankKnotState,
-        w_dst: u64,
-        len: usize,
-        index_of: &impl Fn(usize) -> usize,
-        entries: &mut Vec<Entry>,
-        boundaries: &mut [usize; RANK_KNOT_K - 1],
-    ) -> (RankKnotState, u64) {
-        if w_dst == 0 {
-            return self
-                .merge_range(0, len, index_of, entries, boundaries)
-                .expect("validated coarsen map");
-        }
-        if len < MERGE_FANIN {
-            let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
-            parts[0] = (dst, w_dst);
-            for (offset, slot) in parts[1..1 + len].iter_mut().enumerate() {
-                let idx = index_of(offset);
-                *slot = (self.states[idx], self.observation_weight(idx));
-            }
-            return compress_support(&parts[..1 + len], entries, boundaries);
-        }
-        let (other_state, other_w) = self
-            .merge_range(0, len, index_of, entries, boundaries)
-            .expect("validated coarsen map");
-        compress_support(&[(dst, w_dst), (other_state, other_w)], entries, boundaries)
+    /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.
+    pub fn merge_axis(&self, axis: isize) -> Result<Self> {
+        self.merge_axes(&[axis])
     }
 
-    /// Merge every block along `axis` of `block_shape`, reducing that axis out of the result.
-    pub fn merge_axis(&mut self, axis: isize) -> Result<Self> {
-        self.flush();
-        let (out_shape, _outer, axis_len, inner) =
-            crate::block::resolve_merge_axis(self.layout.shape(), axis)?;
-        let mut merged = Self::with_config(&out_shape, self.config);
-        if axis_len == 0 || merged.states.is_empty() {
+    /// Merge every block along all `axes` of `block_shape` in a single reduction pass,
+    /// reducing those axes out of the resulting elementwise digest.
+    ///
+    /// Negative axes count from the end (`-1` is the last axis). Reducing every axis produces
+    /// a `[1]` scalar digest. Fails with [`crate::Error::InvalidConfig`] if any axis is out
+    /// of range or repeated.
+    pub fn merge_axes(&self, axes: &[isize]) -> Result<Self> {
+        let plan = crate::block::resolve_merge_axes(self.layout.shape(), axes)?;
+        let view = self.flushed();
+        let mut merged = Self::with_config(&plan.out_shape, self.config);
+        if plan.reduce_len == 0 || merged.states.is_empty() {
             return Ok(merged);
         }
         let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
@@ -749,14 +939,12 @@ impl<T: TensorValue> TensorDigest<T> {
                     )
                 },
                 |(entries, boundaries), (out_idx, dst)| {
-                    let outer_idx = out_idx / inner;
-                    let inner_idx = out_idx % inner;
-                    let base = outer_idx * axis_len;
-                    let (state, weight) = self
+                    let base = plan.base_offset(out_idx);
+                    let (state, weight) = view
                         .merge_range(
                             0,
-                            axis_len,
-                            &|k| (base + k) * inner + inner_idx,
+                            plan.reduce_len,
+                            &|r| plan.source_index(base, r),
                             entries,
                             boundaries,
                         )
@@ -772,30 +960,145 @@ impl<T: TensorValue> TensorDigest<T> {
         merged.sample_count = if merged.states.len() == 1 {
             merged.observation_weight(0)
         } else {
-            self.sample_count.saturating_mul(axis_len as u64)
+            view.sample_count().saturating_mul(plan.reduce_len as u64)
         };
         Ok(merged)
     }
 
-    /// Balanced merge of `len` blocks addressed by `index_of`.
+    /// Extract an exact (zero-recompression) slice along `axis` over `range`.
     ///
-    /// `index_of` maps a dense offset in `0..len` to a flat block index. `merge_all` uses the
-    /// identity so it does not allocate an index vector; `merge_cells` passes the caller's
-    /// selection.
-    fn merge_n(&self, len: usize, index_of: &(impl Fn(usize) -> usize + Sync)) -> Result<Self> {
+    /// Fails with [`crate::Error::InvalidConfig`] if `axis` or `range` is out of bounds, or
+    /// [`crate::Error::IncompatibleLayout`] if `range` cuts through a pooled block.
+    pub fn slice(&self, axis: isize, range: std::ops::Range<usize>) -> Result<Self> {
+        let plan = self.layout.slice(axis, range)?;
+        let view = self.flushed();
+        let src_states = view.states();
+        let src_overflows = view.overflow_weights();
+        let mut out = Self::with_layout(plan.layout, self.config);
+        out.sample_count = view.sample_count();
+
+        let slab_len = plan.new_axis_blocks * plan.inner;
+        let old_outer_stride = plan.old_axis_blocks * plan.inner;
+        let start_offset = plan.block_start * plan.inner;
+        for o in 0..plan.outer {
+            let src_start = o * old_outer_stride + start_offset;
+            let dst_start = o * slab_len;
+            out.states[dst_start..dst_start + slab_len]
+                .copy_from_slice(&src_states[src_start..src_start + slab_len]);
+            if !src_overflows.is_empty() {
+                for local in 0..slab_len {
+                    if let Some(w) = overflow_weight_for(src_overflows, src_start + local) {
+                        out.overflow_weights.push((dst_start + local, w));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Split this digest along `axis` into contiguous slices of lengths `sizes` without
+    /// recompression.
+    ///
+    /// `sizes` must sum to `self.shape()[axis]`. Fails with [`crate::Error::InvalidConfig`]
+    /// if `axis` is invalid or `sizes` do not sum to the axis length, or
+    /// [`crate::Error::IncompatibleLayout`] if any cut splits a pooled block.
+    pub fn split(&self, axis: isize, sizes: &[usize]) -> Result<Vec<Self>> {
+        let ndim = self.layout.input_shape().len();
+        let resolved = if axis < 0 {
+            ndim.checked_sub(axis.unsigned_abs())
+        } else {
+            Some(axis as usize)
+        }
+        .filter(|&a| a < ndim)
+        .ok_or(crate::Error::InvalidConfig {
+            parameter: "split axis",
+            message: "must name an existing axis",
+        })?;
+        let expected = self.layout.input_shape()[resolved];
+        let total: usize = sizes.iter().try_fold(0_usize, |acc, &s| acc.checked_add(s)).ok_or(
+            crate::Error::InvalidConfig {
+                parameter: "split sizes",
+                message: "sum of split sizes overflows usize",
+            },
+        )?;
+        if total != expected {
+            return Err(crate::Error::InvalidConfig {
+                parameter: "split sizes",
+                message: "split sizes must sum to the axis length",
+            });
+        }
+        let mut cursor = 0;
+        let mut parts = Vec::with_capacity(sizes.len());
+        for &len in sizes {
+            parts.push(self.slice(axis, cursor..cursor + len)?);
+            cursor += len;
+        }
+        Ok(parts)
+    }
+
+    /// Concatenate digests along `axis` without recompression.
+    ///
+    /// All digests must share the same rank, matching non-concatenated dimensions, and
+    /// compatible block configurations.
+    pub fn concat(digests: &[&Self], axis: isize) -> Result<Self> {
+        let layouts: Vec<&BlockLayout> = digests.iter().map(|d| &d.layout).collect();
+        let plan = BlockLayout::concat(&layouts, axis)?;
+        let views: Vec<FlushedStates<'_>> = digests.iter().map(|d| d.flushed()).collect();
+        let mut out = Self::with_layout(plan.layout, digests[0].config);
+        out.sample_count = views.iter().map(FlushedStates::sample_count).max().unwrap_or(0);
+
+        let dst_outer_stride = plan.total_axis_blocks * plan.inner;
+        let ndim = digests[0].layout.input_shape().len();
+        let resolved = if axis < 0 {
+            ndim - axis.unsigned_abs()
+        } else {
+            axis as usize
+        };
+
+        let mut block_offset = 0;
+        for (digest, view) in digests.iter().zip(&views) {
+            let src_axis_blocks = digest.layout.shape()[resolved];
+            let slab_len = src_axis_blocks * plan.inner;
+            let src_states = view.states();
+            let src_overflows = view.overflow_weights();
+            for o in 0..plan.outer {
+                let src_start = o * slab_len;
+                let dst_start = o * dst_outer_stride + block_offset * plan.inner;
+                out.states[dst_start..dst_start + slab_len]
+                    .copy_from_slice(&src_states[src_start..src_start + slab_len]);
+                if !src_overflows.is_empty() {
+                    for local in 0..slab_len {
+                        if let Some(w) = overflow_weight_for(src_overflows, src_start + local) {
+                            out.overflow_weights.push((dst_start + local, w));
+                        }
+                    }
+                }
+            }
+            block_offset += src_axis_blocks;
+        }
+        if !out.overflow_weights.is_empty() {
+            out.overflow_weights.sort_unstable_by_key(|&(pos, _)| pos);
+        }
+        Ok(out)
+    }
+
+    fn merge_n(
+        &self,
+        view: &FlushedStates<'_>,
+        len: usize,
+        index_of: &(impl Fn(usize) -> usize + Sync),
+    ) -> Result<Self> {
         let mut merged = Self::with_config(&[1], self.config);
         if len == 0 {
             return Ok(merged);
         }
         let (state, weight) = if len >= PARALLEL_MERGE_MIN_BLOCKS {
-            self.merge_range_parallel(0, len, index_of)?
+            view.merge_range_parallel(0, len, index_of)?
         } else {
             let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
             let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-            self.merge_range(0, len, index_of, &mut entries, &mut boundaries)?
+            view.merge_range(0, len, index_of, &mut entries, &mut boundaries)?
         };
-        // A scalar merged digest receives one observation per represented source observation,
-        // so future scalar updates continue with the same old/new weighting.
         merged.states[0] = state;
         if weight > count_total(&state) {
             merged.overflow_weights.push((0, weight));
@@ -804,98 +1107,19 @@ impl<T: TensorValue> TensorDigest<T> {
         Ok(merged)
     }
 
-    /// Parallel top-level fan-out of the `MERGE_FANIN`-way reduction tree.
-    ///
-    /// Each Rayon worker reuses one 32 KiB support buffer across the subtrees it handles, then
-    /// the root combines the `MERGE_FANIN` partial summaries.
-    fn merge_range_parallel(
-        &self,
-        base: usize,
-        len: usize,
-        index_of: &(impl Fn(usize) -> usize + Sync),
-    ) -> Result<(RankKnotState, u64)> {
-        let mut ranges = [(0_usize, 0_usize); MERGE_FANIN];
-        let mut cursor = 0;
-        for (slot, range) in ranges.iter_mut().enumerate() {
-            let slots_left = MERGE_FANIN - slot;
-            let take = (len - cursor).div_ceil(slots_left);
-            *range = (base + cursor, take);
-            cursor += take;
-        }
-        debug_assert_eq!(cursor, len);
-
-        let parts: Vec<(RankKnotState, u64)> = ranges
-            .par_iter()
-            .map_init(
-                || (Vec::with_capacity(MERGE_ENTRY_BUDGET), [0_usize; RANK_KNOT_K - 1]),
-                |(entries, boundaries), &(chunk_base, chunk_len)| {
-                    self.merge_range(chunk_base, chunk_len, index_of, entries, boundaries)
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut entries = Vec::with_capacity(MERGE_ENTRY_BUDGET);
-        let mut boundaries = [0_usize; RANK_KNOT_K - 1];
-        Ok(compress_support(&parts, &mut entries, &mut boundaries))
-    }
-
-    fn merge_range(
-        &self,
-        base: usize,
-        len: usize,
-        index_of: &impl Fn(usize) -> usize,
-        entries: &mut Vec<Entry>,
-        boundaries: &mut [usize; RANK_KNOT_K - 1],
-    ) -> Result<(RankKnotState, u64)> {
-        let mut parts = [(RankKnotState::default(), 0_u64); MERGE_FANIN];
-        if len <= MERGE_FANIN {
-            for (offset, slot) in parts.iter_mut().enumerate().take(len) {
-                let index = index_of(base + offset);
-                check_index(index, self.layout.block_count())?;
-                *slot = (self.states[index], self.observation_weight(index));
-            }
-            return Ok(compress_support(&parts[..len], entries, boundaries));
-        }
-
-        // As-even chunks, with the extra blocks given to the earlier chunks. Every chunk is
-        // shorter than `len`, so the recursion terminates.
-        let mut cursor = 0;
-        for (slot, part) in parts.iter_mut().enumerate() {
-            let slots_left = MERGE_FANIN - slot;
-            let take = (len - cursor).div_ceil(slots_left);
-            *part = self.merge_range(base + cursor, take, index_of, entries, boundaries)?;
-            cursor += take;
-        }
-        debug_assert_eq!(cursor, len);
-        Ok(compress_support(&parts, entries, boundaries))
-    }
-
     /// Return a copy with knots sitting at zero removed.
-    ///
-    /// Intended for inspecting sparse tensors where exact zeros dominate the density and
-    /// hide the shape of everything else.
-    ///
-    /// The surviving knots keep their counts and are re-run through the shared compressor.
-    /// Quantiles of the result are therefore quantiles
-    /// *of the nonzero subpopulation*, not of the original stream.
-    ///
-    /// One consequence is worth stating plainly: `sample_count` is storage-wide in RankKnot,
-    /// not per position, so it cannot be reduced to "the number of nonzero observations" —
-    /// that count differs per position. It is carried over unchanged and no longer agrees
-    /// with the filtered distribution. Treat a filtered digest as a shape to look at, not as
-    /// a population to count.
-    pub fn without_zeros(&mut self) -> Self {
-        self.flush();
+    pub fn without_zeros(&self) -> Self {
+        let view = self.flushed();
         let mut filtered = Self::with_layout(self.layout.clone(), self.config);
-        filtered.sample_count = self.sample_count;
+        filtered.sample_count = view.sample_count();
         let new_overflows: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-        let src_overflows: &[(usize, u64)] = self.overflow_weights.as_slice();
+        let src_overflows = view.overflow_weights();
 
         filtered
             .states
             .par_iter_mut()
             .enumerate()
-            .zip(self.states.par_iter())
+            .zip(view.states().par_iter())
             .with_min_len(64)
             .for_each_init(
                 || (Vec::with_capacity(RANK_KNOT_K), [0_usize; RANK_KNOT_K - 1]),
@@ -952,24 +1176,18 @@ impl<T: TensorValue> TensorDigest<T> {
         filtered
     }
 
-    /// Flush pending rows and return a zstd-compressed bincode snapshot.
-    ///
-    /// Only the compressed summary state is persisted. Buffered rows are folded in by the
-    /// flush, and `buffer_capacity` is deliberately *not* stored: it is an ingestion tuning
-    /// knob that does not affect the encoded distribution, so a loaded digest starts from
-    /// [`RankKnotConfig::default`] and callers who care must reapply their own value.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_bytes(&mut self) -> Result<Vec<u8>> {
-        self.flush();
+    /// Return a zstd-compressed bincode snapshot (including any still-buffered samples).
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let view = self.flushed();
         let snapshot = RankKnotSnapshot {
             kernel_tag: RANK_KNOT_KERNEL_TAG,
             format_version: RANK_KNOT_FORMAT_VERSION,
             knot_count: RANK_KNOT_K as u32,
             dtype_tag: T::DTYPE_TAG,
-            sample_count: self.sample_count,
-            states: self.states.as_slice(),
+            sample_count: view.sample_count(),
+            states: view.states(),
             layout: &self.layout,
-            overflow_weights: self.overflow_weights.as_slice(),
+            overflow_weights: view.overflow_weights(),
         };
         let payload =
             bincode2::serialize(&snapshot).map_err(|error| invalid_data(error.to_string()))?;
@@ -977,7 +1195,7 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Save this digest to a file.
-    pub fn save(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let bytes = self.to_bytes()?;
         std::fs::write(path, bytes).map_err(crate::Error::Io)
     }
@@ -1245,12 +1463,21 @@ impl<T: TensorValue> TensorDigest<T> {
         Ok(())
     }
 
-    /// Total flushed observation weight for an atomic block.
+    /// Total observation weight for an atomic block (including any still-buffered samples).
     ///
     /// Fails with [`crate::Error::IndexOutOfBounds`] if `idx` is not a valid block index.
     pub fn total_weight(&self, idx: usize) -> Result<u32> {
         check_index(idx, self.layout.block_count())?;
-        Ok(self.observation_weight(idx).min(u64::from(u32::MAX)) as u32)
+        let buffered = if self.n_buffered == 0 {
+            0
+        } else {
+            let (_, _, len) = self.layout.span(idx);
+            (self.n_buffered as u64).saturating_mul(len as u64)
+        };
+        Ok(self
+            .observation_weight(idx)
+            .saturating_add(buffered)
+            .min(u64::from(u32::MAX)) as u32)
     }
 
     /// Add one row-major tensor sample.
@@ -1380,9 +1607,9 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Compute one quantile per statistical block, in compact row-major block shape.
-    pub fn quantile(&mut self, q: f32) -> Vec<f32> {
-        self.flush();
-        self.states
+    pub fn quantile(&self, q: f32) -> Vec<f32> {
+        let view = self.flushed();
+        view.states()
             .par_iter()
             .with_min_len(64)
             .map(|state| query(state, q))
@@ -1391,31 +1618,32 @@ impl<T: TensorValue> TensorDigest<T> {
 
     /// Compute one quantile per statistical block directly into a caller-provided slice of
     /// length [`Self::block_count`], avoiding output allocation.
-    pub fn quantile_into(&mut self, q: f32, out: &mut [f32]) -> Result<()> {
+    pub fn quantile_into(&self, q: f32, out: &mut [f32]) -> Result<()> {
         check_sample_len(out.len(), self.states.len())?;
-        self.flush();
+        let view = self.flushed();
         out.par_iter_mut()
-            .zip(self.states.par_iter())
+            .zip(view.states().par_iter())
             .with_min_len(64)
             .for_each(|(dst, state)| *dst = query(state, q));
         Ok(())
     }
 
     /// Compute several quantiles per statistical block.
-    pub fn quantiles(&mut self, qs: &[f32]) -> Vec<Vec<f32>> {
-        self.flush();
+    pub fn quantiles(&self, qs: &[f32]) -> Vec<Vec<f32>> {
         if qs.is_empty() {
             return Vec::new();
         }
         if qs.len() == 1 {
             return vec![self.quantile(qs[0])];
         }
-        let n_states = self.states.len();
+        let view = self.flushed();
+        let states = view.states();
+        let n_states = states.len();
         let n_qs = qs.len();
         let mut per_state = vec![0.0_f32; n_states * n_qs];
         per_state
             .par_chunks_mut(n_qs)
-            .zip(self.states.par_iter())
+            .zip(states.par_iter())
             .with_min_len(64)
             .for_each(|(dst, state)| {
                 query_many(state, qs, dst);
@@ -1431,19 +1659,19 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Compute several quantiles for one atomic block index.
-    pub fn cell_quantiles(&mut self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
+    pub fn cell_quantiles(&self, idx: usize, qs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
-        self.flush();
+        let state = self.effective_state(idx);
         let mut out = vec![0.0_f32; qs.len()];
-        query_many(&self.states[idx], qs, &mut out);
+        query_many(&state, qs, &mut out);
         Ok(out)
     }
 
     /// Estimate the empirical CDF `P(X <= x)` for every statistical block, in compact
     /// row-major block shape.
-    pub fn cdf(&mut self, x: f32) -> Vec<f32> {
-        self.flush();
-        self.states
+    pub fn cdf(&self, x: f32) -> Vec<f32> {
+        let view = self.flushed();
+        view.states()
             .par_iter()
             .with_min_len(64)
             .map(|state| cdf_state(state, x))
@@ -1451,24 +1679,86 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     /// Estimate the empirical CDF `P(X <= x)` for each value in `xs` at one atomic block.
-    pub fn cell_cdf(&mut self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
+    pub fn cell_cdf(&self, idx: usize, xs: &[f32]) -> Result<Vec<f32>> {
         check_index(idx, self.layout.block_count())?;
-        self.flush();
-        let state = &self.states[idx];
+        let state = self.effective_state(idx);
         if state.counts[0] == 0 {
             return Ok(vec![0.0; xs.len()]);
         }
-        let total = count_total(state) as f64;
+        let total = count_total(&state) as f64;
         Ok(xs
             .iter()
-            .map(|&x| cdf_with_total(state, total, x))
+            .map(|&x| cdf_eval(&state, total, x, true) as f32)
+            .collect())
+    }
+
+    /// Estimate the smallest symmetric threshold `t >= 0` such that `P(|X| <= t) = q` for
+    /// every statistical block, in compact row-major block shape.
+    pub fn abs_quantile(&self, q: f32) -> Vec<f32> {
+        let view = self.flushed();
+        view.states()
+            .par_iter()
+            .with_min_len(64)
+            .map(|state| abs_quantile_state(state, q))
+            .collect()
+    }
+
+    /// Estimate the smallest symmetric threshold `t >= 0` such that `P(|X| <= t) = q` for
+    /// one atomic block.
+    pub fn cell_abs_quantile(&self, idx: usize, q: f32) -> Result<f32> {
+        check_index(idx, self.layout.block_count())?;
+        Ok(abs_quantile_state(&self.effective_state(idx), q))
+    }
+
+    /// Estimate the per-block mean squared quantization error (MSE) for candidate uniform
+    /// affine quantization parameters `(scales, zero_points, qmin, qmax)` directly from each
+    /// block's stored knots.
+    ///
+    /// Fails with [`crate::Error::ShapeMismatch`] if `scales.len()` or `zero_points.len()`
+    /// does not equal [`Self::block_count`], or [`crate::Error::InvalidConfig`] if `qmin > qmax`
+    /// or any scale is non-positive/non-finite or any zero point is non-finite.
+    pub fn quantization_mse(
+        &self,
+        scales: &[f32],
+        zero_points: &[f32],
+        qmin: i32,
+        qmax: i32,
+    ) -> Result<Vec<f32>> {
+        let n = self.layout.block_count();
+        check_sample_len(scales.len(), n)?;
+        check_sample_len(zero_points.len(), n)?;
+        if qmin > qmax {
+            return Err(crate::Error::InvalidConfig {
+                parameter: "qmin/qmax",
+                message: "qmin must be <= qmax",
+            });
+        }
+        if scales.iter().any(|&s| !(s > 0.0 && s.is_finite())) {
+            return Err(crate::Error::InvalidConfig {
+                parameter: "scales",
+                message: "all scales must be positive and finite",
+            });
+        }
+        if zero_points.iter().any(|&z| !z.is_finite()) {
+            return Err(crate::Error::InvalidConfig {
+                parameter: "zero_points",
+                message: "all zero points must be finite",
+            });
+        }
+        let view = self.flushed();
+        Ok(view
+            .states()
+            .par_iter()
+            .enumerate()
+            .with_min_len(64)
+            .map(|(i, state)| mse_state(state, scales[i], zero_points[i], qmin, qmax))
             .collect())
     }
 
     /// Analyze the distribution of every statistical block, in compact row-major order.
-    pub fn analyze(&mut self) -> Vec<crate::Distribution> {
-        self.flush();
-        self.states
+    pub fn analyze(&self) -> Vec<crate::Distribution> {
+        let view = self.flushed();
+        view.states()
             .par_iter()
             .with_min_len(64)
             .map(|state| {
@@ -1482,12 +1772,12 @@ impl<T: TensorValue> TensorDigest<T> {
     }
 
     #[cfg(feature = "visualize")]
-    pub fn visualize(&mut self) -> Result<()> {
+    pub fn visualize(&self) -> Result<()> {
         crate::server::serve(self)
     }
 
     #[cfg(feature = "visualize")]
-    pub fn visualize_until(&mut self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+    pub fn visualize_until(&self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
         crate::server::serve_until(self, stop)
     }
 }
@@ -2200,7 +2490,7 @@ fn cdf_state(state: &RankKnotState, x: f32) -> f32 {
         return 0.0;
     }
     let total = count_total(state) as f64;
-    cdf_with_total(state, total, x)
+    cdf_eval(state, total, x, true) as f32
 }
 
 #[inline]
@@ -2214,14 +2504,14 @@ fn interpolate_rank(left_val: f32, left_rank: f64, right_val: f32, right_rank: f
 }
 
 #[inline]
-fn cdf_with_total(state: &RankKnotState, total: f64, x: f32) -> f32 {
+fn cdf_eval(state: &RankKnotState, total: f64, x: f32, inclusive: bool) -> f64 {
     if x.is_nan() {
-        return f32::NAN;
+        return f64::NAN;
     }
-    if x < state.min {
+    if if inclusive { x < state.min } else { x <= state.min } {
         return 0.0;
     }
-    if x >= state.max {
+    if if inclusive { x >= state.max } else { x > state.max } {
         return 1.0;
     }
     let mut prev_rank = 0.0_f64;
@@ -2238,23 +2528,108 @@ fn cdf_with_total(state: &RankKnotState, total: f64, x: f32) -> f32 {
         let val = state.values[index];
         if state.pure_mask & (1_u32 << index) != 0 {
             if x < val {
-                return (interpolate_rank(prev_val, prev_rank, val, left, x) / total) as f32;
+                return interpolate_rank(prev_val, prev_rank, val, left, x) / total;
             }
             if x == val {
-                return (right / total) as f32;
+                return (if inclusive { right } else { left }) / total;
             }
             prev_rank = right;
             prev_val = val;
         } else {
             let rank = (left + right) * 0.5;
             if x <= val {
-                return (interpolate_rank(prev_val, prev_rank, val, rank, x) / total) as f32;
+                return interpolate_rank(prev_val, prev_rank, val, rank, x) / total;
             }
             prev_rank = rank;
             prev_val = val;
         }
     }
-    (interpolate_rank(prev_val, prev_rank, state.max, total, x) / total) as f32
+    interpolate_rank(prev_val, prev_rank, state.max, total, x) / total
+}
+
+fn abs_quantile_state(state: &RankKnotState, q: f32) -> f32 {
+    if state.counts[0] == 0 {
+        return 0.0;
+    }
+    if q.is_nan() {
+        return f32::NAN;
+    }
+    let abs_max = state.min.abs().max(state.max.abs());
+    if q >= 1.0 {
+        return abs_max;
+    }
+    if q <= 0.0 {
+        return if state.min <= 0.0 && state.max >= 0.0 {
+            0.0
+        } else {
+            state.min.abs().min(state.max.abs())
+        };
+    }
+    let total = count_total(state) as f64;
+    let q_f64 = q as f64;
+    let p0 = cdf_eval(state, total, 0.0, true) - cdf_eval(state, total, 0.0, false);
+    if p0 >= q_f64 {
+        return 0.0;
+    }
+    let hi_bound = if abs_max.is_finite() {
+        abs_max as f64
+    } else {
+        let p_fin =
+            cdf_eval(state, total, f32::MAX, true) - cdf_eval(state, total, -f32::MAX, false);
+        if p_fin < q_f64 {
+            return f32::INFINITY;
+        }
+        let mut max_fin = 0.0_f32;
+        for index in 0..RANK_KNOT_K {
+            if state.counts[index] == 0 {
+                break;
+            }
+            let v = state.values[index];
+            if v.is_finite() {
+                max_fin = max_fin.max(v.abs());
+            }
+        }
+        max_fin as f64
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = hi_bound;
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi);
+        let t = mid as f32;
+        let p = cdf_eval(state, total, t, true) - cdf_eval(state, total, -t, false);
+        if p >= q_f64 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi as f32
+}
+
+fn mse_state(state: &RankKnotState, scale: f32, zero_point: f32, qmin: i32, qmax: i32) -> f32 {
+    if state.counts[0] == 0 {
+        return 0.0;
+    }
+    let qmin_f = qmin as f64;
+    let qmax_f = qmax as f64;
+    let inv_scale = 1.0 / scale as f64;
+    let scale_f = scale as f64;
+    let zp_f = zero_point as f64;
+    let mut sum_sq = 0.0_f64;
+    let mut total = 0_u64;
+    for index in 0..RANK_KNOT_K {
+        let count = u64::from(state.counts[index]);
+        if count == 0 {
+            break;
+        }
+        let v = state.values[index] as f64;
+        let q = (v * inv_scale + zp_f).round().clamp(qmin_f, qmax_f);
+        let dequant = (q - zp_f) * scale_f;
+        let diff = v - dequant;
+        sum_sq += (count as f64) * diff * diff;
+        total += count;
+    }
+    (sum_sq / total as f64) as f32
 }
 
 #[inline]

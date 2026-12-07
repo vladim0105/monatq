@@ -45,7 +45,7 @@ fn save_1k_elements(bencher: divan::Bencher) {
     bencher
         .counter(BytesCount::new(file_size))
         .with_inputs(make_digest)
-        .bench_values(|mut td| {
+        .bench_values(|td| {
             td.save(&path).unwrap();
         });
     std::fs::remove_file(&path).ok();

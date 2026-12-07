@@ -173,7 +173,7 @@ fn permuted_digests_survive_a_snapshot() {
         .unwrap();
     digest.permute(&[1, 0]).unwrap();
     let expected = digest.quantile(0.5);
-    let mut restored = TensorDigest::<f32>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
+    let restored = TensorDigest::<f32>::from_bytes(&digest.to_bytes().unwrap()).unwrap();
     assert_eq!(restored.shape(), &[8, 2]);
     assert_eq!(
         restored.block_config(),

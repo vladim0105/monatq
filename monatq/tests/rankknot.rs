@@ -60,7 +60,7 @@ fn merge_fidelity(
     }
 
     let qs = (1..1_000).map(|i| i as f32 / 1_000.0).collect::<Vec<_>>();
-    let mut merged = digest.merge_all();
+    let merged = digest.merge_all();
     assert_eq!(merged.sample_count(), (channels * rows) as u64);
     assert_eq!(merged.min()[0], truth[0]);
     assert_eq!(merged.max()[0], truth[truth.len() - 1]);
@@ -98,7 +98,7 @@ fn merge_cells_unions_support_and_extrema() {
         digest.update(&[x, x + 1.0, -100.0 * x]).unwrap();
     }
 
-    let mut merged = digest.merge_cells(&[0, 1]).unwrap();
+    let merged = digest.merge_cells(&[0, 1]).unwrap();
     assert_eq!(merged.sample_count(), 10_000);
     assert_eq!(merged.min(), vec![0.0]);
     assert_eq!(merged.max(), vec![1.9998]);
@@ -111,7 +111,7 @@ fn merge_cells_unions_support_and_extrema() {
         );
     }
 
-    let mut single = digest.merge_cells(&[2]).unwrap();
+    let single = digest.merge_cells(&[2]).unwrap();
     assert_eq!(single.sample_count(), 5_000);
     assert!((single.quantile(0.5)[0] + 50.0).abs() < 1.0);
 }
@@ -120,7 +120,7 @@ fn merge_cells_unions_support_and_extrema() {
 fn merge_cells_of_nothing_is_empty() {
     let mut digest = TensorDigest::<f32>::new(&[2]);
     digest.update(&[1.0, 2.0]).unwrap();
-    let mut merged = digest.merge_cells(&[]).unwrap();
+    let merged = digest.merge_cells(&[]).unwrap();
     assert_eq!(merged.sample_count(), 0);
     assert_eq!(merged.quantile(0.5), vec![0.0]);
 }
@@ -266,7 +266,7 @@ fn merge_cells_tracks_only_the_selected_population() {
     }
     truth.sort_unstable_by(f32::total_cmp);
 
-    let mut merged = digest.merge_cells(&[0, 2]).unwrap();
+    let merged = digest.merge_cells(&[0, 2]).unwrap();
     assert_eq!(merged.sample_count(), 8_000);
     assert_eq!(merged.min()[0], truth[0]);
     assert_eq!(merged.max()[0], truth[truth.len() - 1]);
@@ -311,7 +311,7 @@ fn merge_channels_pools_only_the_selected_channels() {
             .unwrap();
     }
 
-    let mut merged = digest.merge_channels(&[0, 2]).unwrap();
+    let merged = digest.merge_channels(&[0, 2]).unwrap();
     assert_eq!(merged.sample_count(), 16_000);
     assert_eq!(merged.min(), vec![-5.0]);
     assert_eq!(merged.max(), vec![0.9995]);
@@ -368,7 +368,7 @@ fn endpoint_queries_use_exact_extrema_after_compression() {
     let mut values = (0..2_000).map(|i| i as f32).collect::<Vec<_>>();
     values[123] = -1.0e30;
     values[1789] = 1.0e30;
-    let mut digest = digest(&values);
+    let digest = digest(&values);
     assert_eq!(digest.quantile(-1.0)[0], -1.0e30);
     assert_eq!(digest.quantile(0.0)[0], -1.0e30);
     assert_eq!(digest.quantile(1.0)[0], 1.0e30);
@@ -474,7 +474,7 @@ fn snapshot_roundtrip_preserves_queries_extrema_and_count() {
     let expected_max = original.max();
 
     let bytes = original.to_bytes().expect("serialization failed");
-    let mut loaded =
+    let loaded =
         TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
 
     assert_eq!(loaded.shape(), original.shape());
@@ -512,9 +512,9 @@ fn snapshot_roundtrip_survives_a_file_and_keeps_accepting_updates() {
 
 #[test]
 fn empty_digest_roundtrips() {
-    let mut original = TensorDigest::<f32>::new(&[4]);
+    let original = TensorDigest::<f32>::new(&[4]);
     let bytes = original.to_bytes().expect("serialization failed");
-    let mut loaded =
+    let loaded =
         TensorDigest::<f32>::from_bytes(&bytes).expect("deserialization failed");
     assert_eq!(loaded.sample_count(), 0);
     assert_eq!(loaded.quantile(0.5), vec![0.0; 4]);
@@ -566,7 +566,7 @@ fn i32_digest(values: &[i32]) -> TensorDigest<i32> {
 #[test]
 fn i32_tensors_are_summarised_and_report_exact_extrema() {
     let values: Vec<i32> = (-500..=500).collect();
-    let mut td = i32_digest(&values);
+    let td = i32_digest(&values);
 
     assert_eq!(td.sample_count(), values.len() as u64);
     // Endpoints are stored, not interpolated, so they are exact.
@@ -590,13 +590,13 @@ fn i32_digests_merge_and_round_trip_like_f32_ones() {
         td.update(&[step, step * 2, -step, 7]).unwrap();
     }
 
-    let mut merged = td.merge_all();
+    let merged = td.merge_all();
     assert_eq!(merged.min()[0], -199.0);
     assert_eq!(merged.max()[0], 398.0);
     assert_eq!(merged.sample_count(), 800);
 
     let bytes = td.to_bytes().unwrap();
-    let mut restored = TensorDigest::<i32>::from_bytes(&bytes).unwrap();
+    let restored = TensorDigest::<i32>::from_bytes(&bytes).unwrap();
     assert_eq!(restored.shape(), td.shape());
     assert_eq!(restored.sample_count(), td.sample_count());
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
@@ -632,7 +632,7 @@ fn i32_values_beyond_the_f32_mantissa_lose_exactness() {
     );
     assert_ne!(above as f32 as i32, above, "2^24+1 is expected to round");
 
-    let mut td = i32_digest(&[below, above]);
+    let td = i32_digest(&[below, above]);
     // The extremum is stored as f32, so it reports the rounded neighbour, not `above`.
     assert_eq!(td.max()[0], above as f32);
     assert_eq!(td.max()[0] as i32, above - 1);

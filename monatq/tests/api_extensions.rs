@@ -9,21 +9,21 @@ fn merge_combines_digests() {
         a.update(&[x, x + 10.0, 0.0, -x]).unwrap();
         b.update(&[x + 1.0, x + 11.0, 1.0, -(x + 1.0)]).unwrap();
     }
-    a.merge(&mut b).unwrap();
+    a.merge(&b).unwrap();
     let q50 = a.quantile(0.5);
     assert!((q50[0] - 1.0).abs() < 0.03, "pos 0 median {}", q50[0]);
     assert!((q50[1] - 11.0).abs() < 0.03, "pos 1 median {}", q50[1]);
     assert!((q50[3] + 1.0).abs() < 0.03, "pos 3 median {}", q50[3]);
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
-    let mut wrong_numel = TensorDigest::<f32>::new(&[5]);
-    let err = a.merge(&mut wrong_numel).unwrap_err();
+    let wrong_numel = TensorDigest::<f32>::new(&[5]);
+    let err = a.merge(&wrong_numel).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
     assert_eq!(a.total_weight(0).unwrap(), 2_000);
 
-    let mut coarser =
+    let coarser =
         TensorDigest::<f32>::with_blocks(&[2, 2], BlockConfig::block_size(2, 1)).unwrap();
-    let err = a.merge(&mut coarser).unwrap_err();
+    let err = a.merge(&coarser).unwrap_err();
     assert!(err.is_incompatible_layout(), "unexpected error: {err}");
 }
 
@@ -45,7 +45,7 @@ fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
         expected.update(&b_row).unwrap();
     }
 
-    coarse.merge(&mut fine).unwrap();
+    coarse.merge(&fine).unwrap();
     assert_eq!(coarse.shape(), &[2, 8]);
     assert_eq!(coarse.block_shape(), &[2, 2]);
     assert_eq!(coarse.sample_count(), 400);
@@ -66,7 +66,7 @@ fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
         dst_rem.update(&row).unwrap();
         src_rem.update(&row).unwrap();
     }
-    dst_rem.merge(&mut src_rem).unwrap();
+    dst_rem.merge(&src_rem).unwrap();
     assert_eq!(dst_rem.total_weight(0).unwrap(), 100 * 8);
     assert_eq!(dst_rem.total_weight(1).unwrap(), 100 * 2);
 
@@ -77,7 +77,7 @@ fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
         TensorDigest::<f32>::with_blocks(&[2, 8], BlockConfig::blocks_per_axis(2, -1)).unwrap();
     by_size.update(&[1.0; 16]).unwrap();
     by_count.update(&[3.0; 16]).unwrap();
-    by_size.merge(&mut by_count).unwrap();
+    by_size.merge(&by_count).unwrap();
     assert_eq!(by_size.total_weight(0).unwrap(), 8);
     assert_eq!(by_size.quantile(0.0), vec![1.0; 4]);
     assert_eq!(by_size.quantile(1.0), vec![3.0; 4]);
@@ -89,7 +89,7 @@ fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
     let row: Vec<f32> = (0..256).map(|i| i as f32).collect();
     wide_dst.update(&row).unwrap();
     wide_src.update(&row).unwrap();
-    wide_dst.merge(&mut wide_src).unwrap();
+    wide_dst.merge(&wide_src).unwrap();
     assert_eq!(wide_dst.total_weight(0).unwrap(), 256);
     assert_eq!(wide_dst.min(), vec![0.0, 128.0]);
     assert_eq!(wide_dst.max(), vec![127.0, 255.0]);
@@ -97,13 +97,13 @@ fn merge_accepts_finer_and_equivalent_layouts_and_rejects_splits() {
     // 5. Rejections: misaligned sizes and crossing axes.
     let mut size6 =
         TensorDigest::<f32>::with_blocks(&[2, 10], BlockConfig::block_size(6, -1)).unwrap();
-    assert!(size6.merge(&mut src_rem).unwrap_err().is_incompatible_layout());
+    assert!(size6.merge(&src_rem).unwrap_err().is_incompatible_layout());
 
     let mut axis0 =
         TensorDigest::<f32>::with_blocks(&[4, 4], BlockConfig::block_size(2, 0)).unwrap();
-    let mut axis1 =
+    let axis1 =
         TensorDigest::<f32>::with_blocks(&[4, 4], BlockConfig::block_size(2, 1)).unwrap();
-    assert!(axis0.merge(&mut axis1).unwrap_err().is_incompatible_layout());
+    assert!(axis0.merge(&axis1).unwrap_err().is_incompatible_layout());
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn coarsen_pools_blocks_to_coarser_layout() {
         direct.update(&row).unwrap();
     }
 
-    let mut coarsened = elem.coarsen(BlockConfig::block_size(4, -1)).unwrap();
+    let coarsened = elem.coarsen(BlockConfig::block_size(4, -1)).unwrap();
     assert_eq!(coarsened.shape(), &[2, 8]);
     assert_eq!(coarsened.block_shape(), &[2, 2]);
     assert_eq!(coarsened.sample_count(), 100);
@@ -129,14 +129,14 @@ fn coarsen_pools_blocks_to_coarser_layout() {
     }
 
     // Coarsen again from size 4 to full-axis block (count 1).
-    let mut pooled = coarsened.coarsen(BlockConfig::blocks_per_axis(1, -1)).unwrap();
+    let pooled = coarsened.coarsen(BlockConfig::blocks_per_axis(1, -1)).unwrap();
     assert_eq!(pooled.block_shape(), &[2, 1]);
     assert_eq!(pooled.total_weight(0).unwrap(), 800);
     assert_eq!(pooled.min(), vec![0.0, 8.0]);
     assert_eq!(pooled.max(), vec![99.0 * 16.0 + 7.0, 99.0 * 16.0 + 15.0]);
 
     // Equivalent partition (Identity fast path).
-    let mut equiv = coarsened.coarsen(BlockConfig::blocks_per_axis(2, -1)).unwrap();
+    let equiv = coarsened.coarsen(BlockConfig::blocks_per_axis(2, -1)).unwrap();
     assert_eq!(equiv.block_shape(), &[2, 2]);
     assert_eq!(equiv.quantile(0.5), coarsened.quantile(0.5));
 
@@ -228,7 +228,7 @@ fn merge_axis_reduces_selected_dimension() {
         td.update(&sample).unwrap();
     }
 
-    let mut merged = td.merge_axis(-2).unwrap();
+    let merged = td.merge_axis(-2).unwrap();
     assert_eq!(merged.shape(), &[2, 2]);
     assert_eq!(merged.block_shape(), &[2, 2]);
     let q50 = merged.quantile(0.5);
@@ -242,7 +242,7 @@ fn merge_axis_reduces_selected_dimension() {
         let x = i as f32 / 400.0;
         one_d.update(&[x, x + 1.0, x + 2.0, x + 3.0]).unwrap();
     }
-    let mut collapsed = one_d.merge_axis(0).unwrap();
+    let collapsed = one_d.merge_axis(0).unwrap();
     assert_eq!(collapsed.shape(), &[1]);
     assert!((collapsed.quantile(0.5)[0] - 2.0).abs() < 0.05);
 
@@ -316,4 +316,154 @@ fn cell_knots_exports_ordered_weighted_support() {
     assert!(k1[0].pure);
 
     assert!(td.cell_knots(2).is_err());
+}
+
+#[test]
+fn merge_axes_reduces_multiple_dimensions_in_one_pass() {
+    // 4-D tensor [B=2, C=3, H=2, W=2]: reduce [B, H, W] -> per-channel [C=3].
+    let mut td = TensorDigest::<f32>::new(&[2, 3, 2, 2]);
+    for step in 0..100 {
+        let mut sample = Vec::with_capacity(24);
+        for b in 0..2 {
+            for c in 0..3 {
+                for hw in 0..4 {
+                    sample.push(c as f32 * 100.0 + (step * 8 + b * 4 + hw) as f32 * 0.01);
+                }
+            }
+        }
+        td.update(&sample).unwrap();
+    }
+
+    let per_channel = td.merge_axes(&[0, 2, -1]).unwrap();
+    assert_eq!(per_channel.shape(), &[3]);
+    assert_eq!(per_channel.block_shape(), &[3]);
+    assert_eq!(per_channel.min(), vec![0.0, 100.0, 200.0]);
+    for c in 0..3 {
+        assert_eq!(per_channel.total_weight(c).unwrap(), 100 * 8);
+    }
+
+    // Reducing all axes produces a [1] scalar digest matching merge_all.
+    let all = td.merge_axes(&[0, 1, 2, 3]).unwrap();
+    assert_eq!(all.shape(), &[1]);
+    assert_eq!(all.min(), td.merge_all().min());
+    assert_eq!(all.max(), td.merge_all().max());
+
+    // Duplicate or out-of-range axes are rejected.
+    assert!(matches!(
+        td.merge_axes(&[1, -3]),
+        Err(monatq::Error::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        td.merge_axes(&[4]),
+        Err(monatq::Error::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn slice_split_and_concat_are_exact_and_block_aware() {
+    // Fused QKV-style [6, 4] split along axis 0 into [2, 4], [2, 4], [2, 4] and re-concatenated.
+    let mut qkv =
+        TensorDigest::<f32>::with_blocks(&[6, 4], BlockConfig::block_size(2, -1)).unwrap();
+    for step in 0..100 {
+        let row: Vec<f32> = (0..24).map(|i| (step * 24 + i) as f32).collect();
+        qkv.update(&row).unwrap();
+    }
+
+    let parts = qkv.split(0, &[2, 2, 2]).unwrap();
+    assert_eq!(parts.len(), 3);
+    for part in &parts {
+        assert_eq!(part.shape(), &[2, 4]);
+        assert_eq!(part.block_shape(), &[2, 2]);
+        assert_eq!(part.block_config(), BlockConfig::Size { size: 2, axis: 1 });
+    }
+    let rejoined = TensorDigest::concat(&[&parts[0], &parts[1], &parts[2]], 0).unwrap();
+    assert_eq!(rejoined.shape(), qkv.shape());
+    assert_eq!(rejoined.block_shape(), qkv.block_shape());
+    assert_eq!(rejoined.min(), qkv.min());
+    assert_eq!(rejoined.max(), qkv.max());
+    assert_eq!(rejoined.quantile(0.5), qkv.quantile(0.5));
+
+    // Slicing along the blocked axis on exact block boundaries succeeds; cutting inside fails.
+    let left = qkv.slice(1, 0..2).unwrap();
+    let right = qkv.slice(1, 2..4).unwrap();
+    assert_eq!(left.shape(), &[6, 2]);
+    assert_eq!(left.block_shape(), &[6, 1]);
+    let recon = TensorDigest::concat(&[&left, &right], -1).unwrap();
+    assert_eq!(recon.quantile(0.5), qkv.quantile(0.5));
+
+    assert!(qkv.slice(1, 1..3).unwrap_err().is_incompatible_layout());
+    assert!(matches!(
+        qkv.split(0, &[2, 3]),
+        Err(monatq::Error::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn abs_quantile_and_quantization_mse_work() {
+    // Position 0: symmetric U(-1, 1) -> P(|X| <= t) = t.
+    // Position 1: ReLU-like 50% 0.0, 50% U(0, 10) -> P(|X| <= t) = 0.5 + 0.5*(t/10).
+    let mut td = TensorDigest::<f32>::new(&[2]);
+    for i in 0..2_000 {
+        let sym = -1.0 + 2.0 * (i as f32 + 0.5) / 2_000.0;
+        let relu = if i < 1_000 {
+            0.0
+        } else {
+            10.0 * ((i - 1_000) as f32 + 0.5) / 1_000.0
+        };
+        td.update(&[sym, relu]).unwrap();
+    }
+
+    let a90 = td.abs_quantile(0.9);
+    assert!((a90[0] - 0.9).abs() < 0.03, "sym abs_q(0.9)={}", a90[0]);
+    assert!((a90[1] - 8.0).abs() < 0.25, "relu abs_q(0.9)={}", a90[1]);
+    assert_eq!(td.cell_abs_quantile(0, 0.9).unwrap(), a90[0]);
+    assert_eq!(td.cell_abs_quantile(1, 0.25).unwrap(), 0.0);
+    assert!(td.cell_abs_quantile(0, f32::NAN).unwrap().is_nan());
+
+    // Exact grid quantization yields 0 MSE; coarser scale yields higher MSE.
+    let mut grid = TensorDigest::<f32>::new(&[2]);
+    for i in -4..=4 {
+        grid.update(&[i as f32 * 0.5, i as f32 * 2.0]).unwrap();
+    }
+    let exact_mse = grid.quantization_mse(&[0.5, 2.0], &[0.0, 0.0], -127, 127).unwrap();
+    assert!(exact_mse[0] < 1e-6, "exact mse[0]={}", exact_mse[0]);
+    assert!(exact_mse[1] < 1e-6, "exact mse[1]={}", exact_mse[1]);
+
+    let coarse_mse = grid.quantization_mse(&[1.0, 4.0], &[0.0, 0.0], -127, 127).unwrap();
+    assert!(coarse_mse[0] > 0.05);
+    assert!(coarse_mse[1] > 0.5);
+
+    assert!(grid.quantization_mse(&[0.0, 1.0], &[0.0, 0.0], -127, 127).is_err());
+    assert!(grid.quantization_mse(&[1.0, 1.0], &[0.0, 0.0], 10, -10).is_err());
+}
+
+#[test]
+fn readonly_queries_work_unflushed_and_across_threads() {
+    let mut td = TensorDigest::<f32>::with_config(&[4], RankKnotConfig { buffer_capacity: 16 });
+    for i in 0..5 {
+        let v = i as f32;
+        td.update(&[v, v + 10.0, v + 20.0, v + 30.0]).unwrap();
+    }
+    // Unflushed `&self` queries see all 5 buffered samples without mutating `td`.
+    let q50_unflushed = td.quantile(0.5);
+    let cell_unflushed = td.cell_quantiles(1, &[0.0, 0.5, 1.0]).unwrap();
+    assert_eq!(td.sample_count(), 5);
+    assert_eq!(td.total_weight(0).unwrap(), 5);
+
+    td.flush();
+    assert_eq!(td.quantile(0.5), q50_unflushed);
+    assert_eq!(td.cell_quantiles(1, &[0.0, 0.5, 1.0]).unwrap(), cell_unflushed);
+
+    // Concurrent read-only queries via `Arc<TensorDigest<f32>>`.
+    let shared = std::sync::Arc::new(td);
+    let expected = &q50_unflushed;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let d = std::sync::Arc::clone(&shared);
+            s.spawn(move || {
+                assert_eq!(&d.quantile(0.5), expected);
+                assert_eq!(d.min(), vec![0.0, 10.0, 20.0, 30.0]);
+            });
+        }
+    });
 }

@@ -44,17 +44,17 @@ fn family_cases() -> [(Distribution, Vec<f32>); 4] {
 #[test]
 fn analyze_reference_families() {
     for (expected, values) in family_cases() {
-        let mut d = make_digest(values);
+        let d = make_digest(values);
         assert_eq!(d.analyze(), vec![expected], "family {expected:?}");
     }
 }
 
 #[test]
 fn analyze_degenerate_and_empty() {
-    let mut d = make_digest(std::iter::repeat_n(5.0f32, 200));
+    let d = make_digest(std::iter::repeat_n(5.0f32, 200));
     assert_eq!(d.analyze()[0], Distribution::Unknown);
 
-    let mut empty = TensorDigest::<f32>::new(&[3]);
+    let empty = TensorDigest::<f32>::new(&[3]);
     assert_eq!(
         empty.analyze(),
         vec![
@@ -76,7 +76,7 @@ fn analyze_binormal() {
         .chain((1..=half).map(|i| comp.inverse_cdf(i as f64 / (half + 1) as f64) as f32 + D))
         .collect();
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mut d = make_digest(vals);
+    let d = make_digest(vals);
     assert_eq!(d.analyze()[0], Distribution::BiNormal);
 }
 
@@ -98,8 +98,8 @@ fn analyze_small_n() {
     let normal_dist = Normal::new(0.0, 1.0).unwrap();
     let uniform_dist = Uniform::new(0.0, 1.0).unwrap();
 
-    let mut normal_d = make_digest(samples(&normal_dist, 500));
-    let mut uniform_d = make_digest(samples(&uniform_dist, 500));
+    let normal_d = make_digest(samples(&normal_dist, 500));
+    let uniform_d = make_digest(samples(&uniform_dist, 500));
 
     assert_eq!(normal_d.analyze()[0], Distribution::Normal);
     assert_eq!(uniform_d.analyze()[0], Distribution::Uniform);
@@ -112,12 +112,12 @@ fn without_zeros_recovers_the_shape_a_zero_spike_was_hiding() {
     values.extend_from_slice(&normal);
     values.sort_by(f32::total_cmp);
 
-    let mut td = make_digest(values);
+    let td = make_digest(values);
     assert_eq!(td.quantile(0.25)[0], 0.0);
     assert_eq!(td.quantile(0.5)[0], 0.0);
     assert_eq!(td.quantile(0.75)[0], 0.0);
 
-    let mut filtered = td.without_zeros();
+    let filtered = td.without_zeros();
     let (q25, q75) = (filtered.quantile(0.25)[0], filtered.quantile(0.75)[0]);
     assert!(q25 < -0.3, "q25 {q25} should have opened out below zero");
     assert!(q75 > 0.3, "q75 {q75} should have opened out above zero");
@@ -139,7 +139,7 @@ fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
     }
     td.update(&[-42.0]).unwrap();
 
-    let mut filtered = td.without_zeros();
+    let filtered = td.without_zeros();
     assert_eq!(filtered.min()[0], -42.0);
     assert_eq!(filtered.max()[0], 100.0);
     assert_eq!(filtered.quantile(0.0)[0], -42.0);
@@ -149,8 +149,8 @@ fn without_zeros_keeps_a_nonzero_extremum_and_stays_queryable() {
 
 #[test]
 fn without_zeros_on_an_all_zero_position_yields_an_empty_summary() {
-    let mut td = make_digest(std::iter::repeat_n(0.0f32, 200));
-    let mut filtered = td.without_zeros();
+    let td = make_digest(std::iter::repeat_n(0.0f32, 200));
+    let filtered = td.without_zeros();
     assert_eq!(filtered.min()[0], 0.0);
     assert_eq!(filtered.max()[0], 0.0);
     assert_eq!(filtered.quantile(0.5)[0], 0.0);
@@ -164,9 +164,9 @@ fn without_zeros_survives_a_snapshot_round_trip() {
         let v = (step % 7) as f32 - 3.0;
         td.update(&[v, 0.0]).unwrap();
     }
-    let mut filtered = td.without_zeros();
+    let filtered = td.without_zeros();
     let bytes = filtered.to_bytes().unwrap();
-    let mut restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
+    let restored = TensorDigest::<f32>::from_bytes(&bytes).unwrap();
     for &q in &[0.0, 0.25, 0.5, 0.75, 1.0] {
         assert_eq!(restored.quantile(q), filtered.quantile(q), "q={q}");
     }
@@ -179,11 +179,11 @@ fn without_zeros_updates_weights_so_subsequent_merges_are_unbiased() {
         let v0 = if i < 10 { 1_000.0 } else { 0.0 };
         td.update(&[v0, 1.0]).unwrap();
     }
-    let mut filtered = td.without_zeros();
+    let filtered = td.without_zeros();
     assert_eq!(filtered.total_weight(0).unwrap(), 10);
     assert_eq!(filtered.total_weight(1).unwrap(), 1_000);
 
-    let mut merged = filtered.merge_all();
+    let merged = filtered.merge_all();
     assert_eq!(merged.sample_count(), 1_010);
     assert_eq!(merged.quantile(0.5)[0], 1.0);
     assert_eq!(merged.quantile(0.95)[0], 1.0);

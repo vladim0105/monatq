@@ -20,7 +20,7 @@ fn samples<D: ContinuousCDF<f64, f64>>(dist: &D, n: usize) -> Vec<f32> {
 #[test]
 fn median_uniform() {
     let dist = Uniform::new(0.0, 1000.0).unwrap();
-    let mut d = make_digest(samples(&dist, 5000));
+    let d = make_digest(samples(&dist, 5000));
     let median = d.quantile(0.5)[0];
     let expected = dist.inverse_cdf(0.5) as f32;
     let err = (median - expected).abs();
@@ -35,7 +35,7 @@ fn min_max() {
     let values = samples(&dist, 5000);
     let expected_min = *values.first().unwrap();
     let expected_max = *values.last().unwrap();
-    let mut d = make_digest(values);
+    let d = make_digest(values);
     assert_eq!(d.quantile(0.0)[0], expected_min);
     assert_eq!(d.quantile(1.0)[0], expected_max);
 }
@@ -43,7 +43,7 @@ fn min_max() {
 #[test]
 fn monotone_quantiles() {
     let dist = Normal::new(0.0, 1.0).unwrap();
-    let mut d = make_digest(samples(&dist, 2000));
+    let d = make_digest(samples(&dist, 2000));
     let qs = [0.1, 0.25, 0.5, 0.75, 0.9];
     let values: Vec<f32> = qs.iter().map(|&q| d.quantile(q)[0]).collect();
     for w in values.windows(2) {
@@ -53,7 +53,7 @@ fn monotone_quantiles() {
 
 #[test]
 fn single_element() {
-    let mut d = make_digest([42.0]);
+    let d = make_digest([42.0]);
     assert_eq!(d.quantile(0.0)[0], 42.0);
     assert_eq!(d.quantile(0.5)[0], 42.0);
     assert_eq!(d.quantile(1.0)[0], 42.0);
@@ -61,7 +61,7 @@ fn single_element() {
 
 #[test]
 fn all_same_value() {
-    let mut d = make_digest(std::iter::repeat_n(7.0f32, 200));
+    let d = make_digest(std::iter::repeat_n(7.0f32, 200));
     assert_eq!(d.quantile(0.5)[0], 7.0);
 }
 
@@ -71,7 +71,7 @@ fn tail_accuracy() {
     // Tests both tails — negative (q=0.01, q=0.05) and positive (q=0.95, q=0.99).
     // V2 has no special singleton-max guarantee, so tail error is slightly larger than v1.
     let dist = Normal::new(0.0, 1.0).unwrap();
-    let mut d = make_digest(samples(&dist, 10000));
+    let d = make_digest(samples(&dist, 10000));
     for &q in &[0.01f64, 0.05, 0.95, 0.99] {
         let expected = dist.inverse_cdf(q) as f32;
         let got = d.quantile(q as f32)[0];
@@ -87,7 +87,7 @@ fn tail_accuracy() {
 fn spanning_zero() {
     // Uniform(-500, 500): median should be near 0, q<0.5 negative, q>0.5 positive.
     let dist = Uniform::new(-500.0, 500.0).unwrap();
-    let mut d = make_digest(samples(&dist, 5000));
+    let d = make_digest(samples(&dist, 5000));
     let median = d.quantile(0.5)[0];
     assert!(median.abs() < 0.5, "median {median} not near 0");
     let q25 = d.quantile(0.25)[0];
@@ -107,7 +107,7 @@ fn negative_values() {
     let dist = Uniform::new(-1000.0, 0.0).unwrap();
     let values = samples(&dist, 5000);
     let expected_min = *values.first().unwrap();
-    let mut d = make_digest(values);
+    let d = make_digest(values);
     // Median should be near -500.
     let median = d.quantile(0.5)[0];
     let err = (median - (-500.0f32)).abs();
@@ -120,7 +120,7 @@ fn negative_values() {
 fn triggers_compress() {
     // 1500 samples with buffer_capacity=200 forces 7 buffer flushes before quantile.
     let dist = Uniform::new(0.0, 600.0).unwrap();
-    let mut d = make_digest(samples(&dist, 1500));
+    let d = make_digest(samples(&dist, 1500));
     let median = d.quantile(0.5)[0];
     let expected = dist.inverse_cdf(0.5) as f32;
     let err = (median - expected).abs();
@@ -131,7 +131,7 @@ fn triggers_compress() {
 fn quantile_accuracy_normal() {
     // Interior quantiles for N(0,1) with 10000 samples.
     let dist = Normal::new(0.0, 1.0).unwrap();
-    let mut d = make_digest(samples(&dist, 10000));
+    let d = make_digest(samples(&dist, 10000));
     for &q in &[0.1f64, 0.25, 0.5, 0.75, 0.9] {
         let expected = dist.inverse_cdf(q) as f32;
         let got = d.quantile(q as f32)[0];
@@ -147,7 +147,7 @@ fn quantile_accuracy_normal() {
 fn quantiles_consistent() {
     // quantiles() must return the same results as individual quantile() calls.
     let dist = Normal::new(0.0, 1.0).unwrap();
-    let mut d = make_digest(samples(&dist, 2000));
+    let d = make_digest(samples(&dist, 2000));
     let qs = [0.25f32, 0.5, 0.75];
     let batch = d.quantiles(&qs);
     for (i, &q) in qs.iter().enumerate() {
@@ -197,7 +197,7 @@ fn merge_cells_combines_selected_distributions() {
         expected.update(&[-v]).unwrap();
     }
 
-    let mut merged = td.merge_cells(&[0, 2]).unwrap();
+    let merged = td.merge_cells(&[0, 2]).unwrap();
     for &q in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
         let got = merged.quantile(q)[0];
         let want = expected.quantile(q)[0];
@@ -214,7 +214,7 @@ fn merge_cells_empty_selection_returns_empty_digest() {
     let mut td = TensorDigest::<f32>::new(&[2]);
     td.update(&[1.0, 2.0]).unwrap();
 
-    let mut merged = td.merge_cells(&[]).unwrap();
+    let merged = td.merge_cells(&[]).unwrap();
     assert_eq!(merged.shape(), &[1]);
     assert_eq!(merged.block_count(), 1);
     assert_eq!(merged.quantile(0.5)[0], 0.0);
@@ -238,7 +238,7 @@ fn merge_cells_all_tensor_elements_matches_expected_for_large_tensor() {
     }
 
     let indices: Vec<usize> = (0..numel).collect();
-    let mut merged = td.merge_cells(&indices).unwrap();
+    let merged = td.merge_cells(&indices).unwrap();
 
     for &q in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
         let got = merged.quantile(q)[0];
@@ -296,7 +296,7 @@ fn out_of_bounds_positions_are_rejected() {
 #[test]
 fn flush_idempotent() {
     let dist = Normal::new(0.0, 1.0).unwrap();
-    let mut d = make_digest(samples(&dist, 2000));
+    let d = make_digest(samples(&dist, 2000));
     let first = d.quantile(0.5)[0];
     let second = d.quantile(0.5)[0];
     assert_eq!(first, second, "quantile(0.5) changed between calls");

@@ -434,6 +434,186 @@ impl BlockLayout {
         })
     }
 
+    /// Plan an exact (zero-recompression) slice along `axis` over `range`.
+    pub(crate) fn slice(
+        &self,
+        axis: isize,
+        range: std::ops::Range<usize>,
+    ) -> Result<SlicePlan> {
+        let ndim = self.input_shape.len();
+        let resolved = resolve_axis(ndim, axis, "slice axis")?;
+        let dim = self.input_shape[resolved];
+        if range.start > range.end || range.end > dim {
+            return Err(Error::InvalidConfig {
+                parameter: "slice range",
+                message: "must satisfy start <= end <= axis length",
+            });
+        }
+        let new_dim = range.end - range.start;
+        let (block_start, block_end, new_config) =
+            if self.grouping != Grouping::Elementwise && self.axis == resolved {
+                let block_start = self.boundary_block(range.start).ok_or_else(|| {
+                    incompatible("slice", "slice range cuts through a pooled block")
+                })?;
+                let block_end = self.boundary_block(range.end).ok_or_else(|| {
+                    incompatible("slice", "slice range cuts through a pooled block")
+                })?;
+                let cfg = match self.grouping {
+                    Grouping::Size(size) => BlockConfig::Size {
+                        size,
+                        axis: resolved as isize,
+                    },
+                    Grouping::Count(_) => {
+                        if block_end == block_start {
+                            BlockConfig::Elementwise
+                        } else {
+                            BlockConfig::Count {
+                                count: block_end - block_start,
+                                axis: resolved as isize,
+                            }
+                        }
+                    }
+                    Grouping::Elementwise => unreachable!(),
+                };
+                (block_start, block_end, cfg)
+            } else {
+                (range.start, range.end, self.config())
+            };
+
+        let mut new_shape = self.input_shape.clone();
+        new_shape[resolved] = new_dim;
+        let layout = Self::new(&new_shape, new_config)?;
+        let outer: usize = self.shape[..resolved].iter().product();
+        let inner: usize = self.shape[resolved + 1..].iter().product();
+        Ok(SlicePlan {
+            layout,
+            outer,
+            old_axis_blocks: self.shape[resolved],
+            new_axis_blocks: block_end - block_start,
+            block_start,
+            inner,
+        })
+    }
+
+    /// Return the block index along `self.axis` whose range starts at `pos` (or `blocks_axis`
+    /// when `pos == axis_len`), or `None` if `pos` falls strictly inside a block.
+    fn boundary_block(&self, pos: usize) -> Option<usize> {
+        if pos == self.axis_len {
+            return Some(self.blocks_axis);
+        }
+        let block = self.axis_block(pos);
+        (self.axis_range(block).0 == pos).then_some(block)
+    }
+
+    /// Plan an exact (zero-recompression) concatenation of `layouts` along `axis`.
+    pub(crate) fn concat(layouts: &[&Self], axis: isize) -> Result<ConcatPlan> {
+        let first = layouts.first().ok_or(Error::InvalidConfig {
+            parameter: "digests",
+            message: "must provide at least one digest to concat",
+        })?;
+        let ndim = first.input_shape.len();
+        let resolved = resolve_axis(ndim, axis, "concat axis")?;
+
+        let mut total_dim = 0_usize;
+        let mut total_axis_blocks = 0_usize;
+        for &layout in layouts {
+            if layout.input_shape.len() != ndim {
+                return Err(incompatible(
+                    "concat",
+                    "all digests must have the same rank",
+                ));
+            }
+            for d in 0..ndim {
+                if d != resolved && layout.input_shape[d] != first.input_shape[d] {
+                    return Err(incompatible(
+                        "concat",
+                        "non-concatenated dimensions must match",
+                    ));
+                }
+            }
+            total_dim = total_dim
+                .checked_add(layout.input_shape[resolved])
+                .ok_or(Error::InvalidConfig {
+                    parameter: "shape",
+                    message: "concatenated axis length overflows usize",
+                })?;
+            total_axis_blocks += layout.shape[resolved];
+        }
+
+        let mut new_shape = first.input_shape.clone();
+        new_shape[resolved] = total_dim;
+
+        let new_config = if layouts.iter().all(|l| l.grouping == Grouping::Elementwise) {
+            BlockConfig::Elementwise
+        } else if layouts
+            .iter()
+            .all(|l| l.grouping != Grouping::Elementwise && l.axis != resolved && l.config() == first.config())
+        {
+            first.config()
+        } else if layouts
+            .iter()
+            .all(|l| l.grouping != Grouping::Elementwise && l.axis == resolved)
+        {
+            if let Grouping::Size(size) = first.grouping
+                && layouts.iter().all(|l| l.grouping == Grouping::Size(size))
+                && layouts[..layouts.len() - 1]
+                    .iter()
+                    .all(|l| l.axis_len % size == 0)
+            {
+                BlockConfig::Size {
+                    size,
+                    axis: resolved as isize,
+                }
+            } else if total_axis_blocks > 0 {
+                let candidate = Self::new(
+                    &new_shape,
+                    BlockConfig::Count {
+                        count: total_axis_blocks,
+                        axis: resolved as isize,
+                    },
+                )?;
+                let mut k = 0;
+                let mut matches = true;
+                for &l in layouts {
+                    for b in 0..l.blocks_axis {
+                        if candidate.axis_range(k).1 != l.axis_range(b).1 {
+                            matches = false;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if !matches {
+                        break;
+                    }
+                }
+                if !matches {
+                    return Err(incompatible(
+                        "concat",
+                        "block layouts along the concatenation axis are incompatible",
+                    ));
+                }
+                candidate.config()
+            } else {
+                BlockConfig::Elementwise
+            }
+        } else {
+            return Err(incompatible(
+                "concat",
+                "digests must have compatible block configurations",
+            ));
+        };
+
+        let layout = Self::new(&new_shape, new_config)?;
+        let outer: usize = first.shape[..resolved].iter().product();
+        let inner: usize = first.shape[resolved + 1..].iter().product();
+        Ok(ConcatPlan {
+            layout,
+            outer,
+            total_axis_blocks,
+            inner,
+        })
+    }
+
     /// Compact block index that owns flat input position `flat`.
     fn block_index(&self, flat: usize) -> usize {
         debug_assert!(self.inner > 0 && self.axis_len > 0);
@@ -564,32 +744,113 @@ pub(crate) fn permute_rows<T: Copy>(buffer: &mut [T], rows: usize, order: &[usiz
     }
 }
 
-/// Resolve a signed axis against `block_shape` for `merge_axis`, returning
-/// `(output_shape, outer, axis_len, inner)`.
-pub(crate) fn resolve_merge_axis(
-    block_shape: &[usize],
-    axis: isize,
-) -> Result<(Vec<usize>, usize, usize, usize)> {
-    let resolved = if axis < 0 {
-        block_shape.len().checked_sub(axis.unsigned_abs())
+pub(crate) struct SlicePlan {
+    pub layout: BlockLayout,
+    pub outer: usize,
+    pub old_axis_blocks: usize,
+    pub new_axis_blocks: usize,
+    pub block_start: usize,
+    pub inner: usize,
+}
+
+pub(crate) struct ConcatPlan {
+    pub layout: BlockLayout,
+    pub outer: usize,
+    pub total_axis_blocks: usize,
+    pub inner: usize,
+}
+
+pub(crate) struct MergeAxesPlan {
+    pub out_shape: Vec<usize>,
+    pub reduce_len: usize,
+    keep_dims: Vec<usize>,
+    keep_strides: Vec<usize>,
+    reduce_dims: Vec<usize>,
+    reduce_strides: Vec<usize>,
+}
+
+impl MergeAxesPlan {
+    pub(crate) fn base_offset(&self, mut out_idx: usize) -> usize {
+        let mut offset = 0;
+        for (&dim, &stride) in self.keep_dims.iter().zip(&self.keep_strides).rev() {
+            let coord = out_idx % dim;
+            out_idx /= dim;
+            offset += coord * stride;
+        }
+        offset
+    }
+
+    pub(crate) fn source_index(&self, base: usize, mut r: usize) -> usize {
+        let mut offset = base;
+        for (&dim, &stride) in self.reduce_dims.iter().zip(&self.reduce_strides).rev() {
+            let coord = r % dim;
+            r /= dim;
+            offset += coord * stride;
+        }
+        offset
+    }
+}
+
+fn resolve_axis(ndim: usize, axis: isize, parameter: &'static str) -> Result<usize> {
+    if axis < 0 {
+        ndim.checked_sub(axis.unsigned_abs())
     } else {
         Some(axis as usize)
     }
-    .filter(|&a| a < block_shape.len())
+    .filter(|&a| a < ndim)
     .ok_or(Error::InvalidConfig {
-        parameter: "merge axis",
-        message: "must name an existing block axis",
-    })?;
-    let outer: usize = block_shape[..resolved].iter().product();
-    let axis_len = block_shape[resolved];
-    let inner: usize = block_shape[resolved + 1..].iter().product();
-    let mut out_shape = Vec::with_capacity(block_shape.len().saturating_sub(1).max(1));
-    out_shape.extend_from_slice(&block_shape[..resolved]);
-    out_shape.extend_from_slice(&block_shape[resolved + 1..]);
+        parameter,
+        message: "must name an existing axis",
+    })
+}
+
+/// Resolve a set of distinct signed axes against `block_shape` for `merge_axes`.
+pub(crate) fn resolve_merge_axes(block_shape: &[usize], axes: &[isize]) -> Result<MergeAxesPlan> {
+    let ndim = block_shape.len();
+    let mut reduced = vec![false; ndim];
+    for &axis in axes {
+        let resolved = resolve_axis(ndim, axis, "merge axis")?;
+        if std::mem::replace(&mut reduced[resolved], true) {
+            return Err(Error::InvalidConfig {
+                parameter: "merge axes",
+                message: "must not repeat an axis",
+            });
+        }
+    }
+
+    let mut strides = vec![1_usize; ndim];
+    for d in (0..ndim.saturating_sub(1)).rev() {
+        strides[d] = strides[d + 1] * block_shape[d + 1];
+    }
+
+    let mut keep_dims = Vec::new();
+    let mut keep_strides = Vec::new();
+    let mut reduce_dims = Vec::new();
+    let mut reduce_strides = Vec::new();
+    for d in 0..ndim {
+        if reduced[d] {
+            reduce_dims.push(block_shape[d]);
+            reduce_strides.push(strides[d]);
+        } else {
+            keep_dims.push(block_shape[d]);
+            keep_strides.push(strides[d]);
+        }
+    }
+
+    let reduce_len: usize = reduce_dims.iter().product();
+    let mut out_shape = keep_dims.clone();
     if out_shape.is_empty() {
         out_shape.push(1);
     }
-    Ok((out_shape, outer, axis_len, inner))
+
+    Ok(MergeAxesPlan {
+        out_shape,
+        reduce_len,
+        keep_dims,
+        keep_strides,
+        reduce_dims,
+        reduce_strides,
+    })
 }
 
 fn incompatible(operation: &'static str, reason: &'static str) -> Error {

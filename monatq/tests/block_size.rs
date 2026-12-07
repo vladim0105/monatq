@@ -29,7 +29,7 @@ fn fixed_size_groups() {
     restored.update(&values).unwrap();
     restored.flush();
     assert_eq!(restored.total_weight(4).unwrap(), 3);
-    let mut merged = restored.merge_cells(&[0, 2, 4]).unwrap();
+    let merged = restored.merge_cells(&[0, 2, 4]).unwrap();
     assert_eq!(merged.total_weight(0).unwrap(), 15);
     assert_eq!(merged.cell_quantiles(0, &[0., 1.]).unwrap(), vec![0., 8.]);
 

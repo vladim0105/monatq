@@ -355,3 +355,25 @@ class TestMergeAndCoarsen:
 
         with pytest.raises(ValueError, match="split"):
             pooled.coarsen(BlockConfig(block_size=2))
+
+    def test_merge_axes_slice_split_concat_and_quant_helpers(self):
+        td = TensorDigest([2, 4, 2])
+        row = np.arange(16, dtype=np.float32).reshape(2, 4, 2)
+        td.update(row)
+        reduced = td.merge_axes([0, -1])
+        assert reduced.shape == [4]
+
+        left, right = td.split(1, [2, 2])
+        assert left.shape == [2, 2, 2]
+        assert right.shape == [2, 2, 2]
+        rejoined = TensorDigest.concat([left, right], 1)
+        assert rejoined.shape == [2, 4, 2]
+        assert rejoined.quantile(0.5) == pytest.approx(td.quantile(0.5))
+
+        sliced = td.slice(1, 0, 2)
+        assert sliced.quantile(0.5) == pytest.approx(left.quantile(0.5))
+
+        abs_q = td.abs_quantile(1.0)
+        assert abs_q == pytest.approx(list(row.reshape(-1)))
+        mse = td.quantization_mse([1.0] * 16, [0.0] * 16, -127, 127)
+        assert mse == pytest.approx([0.0] * 16, abs=1e-6)
